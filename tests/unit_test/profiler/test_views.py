@@ -60,6 +60,13 @@ def make_ev(request_id, stage, name, ts, **md):
     }
 
 
+def with_monotonic(event: dict, monotonic_ns: int, boot_id: str = "boot-1") -> dict:
+    event["monotonic_ns"] = monotonic_ns
+    event["clock"] = "CLOCK_MONOTONIC"
+    event["host_boot_id"] = boot_id
+    return event
+
+
 # ---------------------------------------------------------------------------
 # Timeline
 # ---------------------------------------------------------------------------
@@ -116,6 +123,53 @@ def test_timeline_merges_multiple_files(tmp_path: Path) -> None:
         "request_admission",
         "stage_input_received",
         "request_complete",
+    ]
+
+
+def test_timeline_prefers_same_boot_monotonic_clock(tmp_path: Path) -> None:
+    events = [
+        with_monotonic(
+            make_ev("r1", "coordinator", "request_admission", 2_000), 100
+        ),
+        with_monotonic(
+            make_ev("r1", "thinker", "stage_input_received", 1_000), 200
+        ),
+    ]
+    write_events(tmp_path / "events_x_1.jsonl", events)
+
+    timeline = reconstruct_timelines(tmp_path)["r1"]
+
+    assert timeline.uses_monotonic_clock is True
+    assert [event["event_name"] for event in timeline.events] == [
+        "request_admission",
+        "stage_input_received",
+    ]
+    assert timeline.total_ms == 0.0001
+
+
+def test_timeline_falls_back_to_wall_clock_for_different_boots(
+    tmp_path: Path,
+) -> None:
+    events = [
+        with_monotonic(
+            make_ev("r1", "coordinator", "request_admission", 2_000),
+            100,
+            "boot-1",
+        ),
+        with_monotonic(
+            make_ev("r1", "thinker", "stage_input_received", 1_000),
+            200,
+            "boot-2",
+        ),
+    ]
+    write_events(tmp_path / "events_x_1.jsonl", events)
+
+    timeline = reconstruct_timelines(tmp_path)["r1"]
+
+    assert timeline.uses_monotonic_clock is False
+    assert [event["event_name"] for event in timeline.events] == [
+        "stage_input_received",
+        "request_admission",
     ]
 
 

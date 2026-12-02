@@ -19,6 +19,8 @@ from typing_extensions import Unpack
 from sglang_omni.models.qwen3_omni.config import TALKER_START_MIN_CHUNKS
 from sglang_omni.models.qwen3_omni.payload_types import NO_SPEECH
 from sglang_omni.pipeline.stage.stream_queue import StreamItem
+from sglang_omni.profiler.event_recorder import emit as _emit_event
+from sglang_omni.profiler.event_recorder import get_recorder as _get_event_recorder
 from sglang_omni.proto.request import StagePayload
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler, OmniSchedulerArguments
 from sglang_omni.scheduling.sglang_backend.ar_session import SessionUnit
@@ -79,6 +81,7 @@ class QwenTalkerScheduler(OmniScheduler[SGLangARRequestData]):
         self.im_end_token_id = im_end_token_id
         self.excluded_row_steps = 0
         self.excluded_batch = None
+        self.profile_waiting_for_thinker_text: set[str] = set()
 
     def count_usable_prefetched_chunks(self, prefetched: list[StreamItem]) -> int:
         im_end = self.im_end_token_id
@@ -142,6 +145,7 @@ class QwenTalkerScheduler(OmniScheduler[SGLangARRequestData]):
     def update_running_batch(self, batch: ScheduleBatch) -> ScheduleBatch | None:
         """Decode the rows whose next input has arrived; the others are excluded from the step and keep their KV."""
         ready_rows = self.model_runner.ready_decode_rows(batch)
+        self.emit_decode_readiness(batch, ready_rows)
         if len(ready_rows) == batch.batch_size():
             return super().update_running_batch(batch)
         else:
@@ -181,6 +185,76 @@ class QwenTalkerScheduler(OmniScheduler[SGLangARRequestData]):
         else:
             pass
         return decode_batch
+
+    def emit_decode_readiness(
+        self, batch: ScheduleBatch, ready_rows: list[int]
+    ) -> None:
+        """Record effective Talker batch size and thinker-text starvation.
+
+        This reads only Python queue lengths. Start/end transitions avoid an
+        event storm while a row waits and introduce no CUDA synchronization.
+        """
+        if not _get_event_recorder().is_active():
+            return
+        else:
+            pass
+        ready = set(ready_rows)
+        candidate_batch_size = batch.batch_size()
+        ready_batch_size = len(ready_rows)
+        next_iteration_id = int(self.forward_ct + 1)
+        for row_index, request in enumerate(batch.reqs):
+            data = request.omni_data
+            if data is None:
+                continue
+            else:
+                pass
+            text_depth = len(data.pending_text_queue or ())
+            feedback_depth = len(data.pending_feedback_queue or ())
+            is_ready = row_index in ready
+            starving = (
+                feedback_depth > 0
+                and text_depth == 0
+                and not bool(data.thinker_chunks_done)
+                and request.to_finish is None
+            )
+            metadata = {
+                "batch_id": next_iteration_id,
+                "iteration_id": next_iteration_id,
+                "candidate_batch_size": candidate_batch_size,
+                "actual_batch_size": ready_batch_size,
+                "pending_text_depth": text_depth,
+                "pending_feedback_depth": feedback_depth,
+                "thinker_chunks_done": bool(data.thinker_chunks_done),
+                "ready": is_ready,
+            }
+            if starving and request.rid not in self.profile_waiting_for_thinker_text:
+                self.profile_waiting_for_thinker_text.add(request.rid)
+                _emit_event(
+                    request_id=request.rid,
+                    stage=None,
+                    event_name="talker_thinker_starvation_start",
+                    metadata=metadata,
+                )
+            elif (
+                request.rid in self.profile_waiting_for_thinker_text
+                and (is_ready or data.thinker_chunks_done or request.to_finish is not None)
+            ):
+                self.profile_waiting_for_thinker_text.discard(request.rid)
+                _emit_event(
+                    request_id=request.rid,
+                    stage=None,
+                    event_name="talker_thinker_starvation_end",
+                    metadata=metadata,
+                )
+            else:
+                pass
+            if is_ready:
+                _emit_event(
+                    request_id=request.rid,
+                    stage=None,
+                    event_name="talker_decode_row_selected",
+                    metadata=metadata,
+                )
 
     def copy_rows(self, batch: ScheduleBatch, row_indices: list[int]) -> ScheduleBatch:
         """A batch of these rows that keeps their KV slot, length and next input id."""

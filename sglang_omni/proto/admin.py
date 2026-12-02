@@ -16,6 +16,8 @@ ADMIN_UPDATE_WEIGHTS_FROM_DISTRIBUTED = "update_weights_from_distributed"
 ADMIN_INIT_WEIGHTS_UPDATE_GROUP = "init_weights_update_group"
 ADMIN_DESTROY_WEIGHTS_UPDATE_GROUP = "destroy_weights_update_group"
 ADMIN_WEIGHTS_CHECKER = "weights_checker"
+ADMIN_PROFILER_STOP_AND_WAIT = "profiler_stop_and_wait"
+ADMIN_NSYS_START_AND_WAIT = "nsys_start_and_wait"
 
 
 class SerializedAdminResult(TypedDict):

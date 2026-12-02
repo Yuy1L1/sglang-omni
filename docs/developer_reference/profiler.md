@@ -116,6 +116,59 @@ Custom callsites can call `sglang_omni.profiler.event_recorder.emit(...)` to
 add domain-specific events. Events from inactive recorders are no-ops, so
 instrumentation sites do not need to guard against the disabled case.
 
+## M2 speculative-decoding instrumentation
+
+Set `profile_mode` to `M2` on `/start_request_profile` to activate detailed
+speculative-decoding boundaries. The SGLang core observer is unregistered
+outside an active M2 recording, and its spans use the host monotonic clock.
+They do not create CUDA events, read device tensor contents, or synchronize a
+device.
+
+M2 records the following paired operations when the algorithm executes them:
+
+- `target_prefill`
+- `draft_context_initialization`
+- `draft_input_preparation`
+- `draft_model_forward`
+- `target_verify_preparation`
+- `target_verification`
+- `acceptance_sampling`
+- `target_kv_bookkeeping`
+- `draft_kv_update`
+- `output_processing`
+
+Every shared batch boundary is repeated for each participating request with a
+common `batch_id`, `iteration_id`, `actual_batch_size`, and exact monotonic
+timestamp. This preserves request correlation. The M2 report deduplicates the
+copies before calculating batch cost. `draft_model_forward` and
+`target_verification` also report CUDA Graph requested/replay status where the
+runtime exposes it, but their paired host duration remains an enqueue-side wall
+interval rather than GPU execution time.
+
+After the runtime's existing asynchronous result copy has reached the CPU,
+`spec_iteration_result` records per request:
+
+- proposed draft tokens;
+- accepted draft tokens, excluding the bonus token;
+- committed output tokens, including the bonus token;
+- acceptance rate;
+- verify width, context length, actual batch size, and CUDA Graph status.
+
+No extra device-to-host copy is introduced for these counters. A missing end
+boundary is retained as an incomplete operation rather than imputed.
+
+Generate the batch and request tables with:
+
+```bash
+python -m sglang_omni.profiler.speculative /ssd2/path/to/events \
+  --out-dir /ssd2/path/to/fresh-analysis-directory
+```
+
+The command writes `speculative_summary.json`,
+`speculative_operations.csv`, and `speculative_iterations.csv`. The operation
+CSV is batch-level; the iteration CSV is request-level. GPU execution
+intervals still require M3/Nsight or another asynchronous GPU timestamp source.
+
 ## Full Duplex session Unit metrics
 
 Pass `event_buffer_capacity` to `POST /start_request_profile`, or to `POST /start_profile` when request-event recording is enabled. For example:

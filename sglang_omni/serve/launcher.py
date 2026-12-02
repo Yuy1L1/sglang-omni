@@ -37,7 +37,7 @@ from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from types import FrameType
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 import httpx
 import uvicorn
@@ -61,7 +61,13 @@ from sglang_omni.preprocessing.resource_connector import export_media_policy
 from sglang_omni.profiler.event_recorder import DEFAULT_FINALIZATION_TIMEOUT_SECONDS
 from sglang_omni.profiler.event_recorder import get_recorder as _get_event_recorder
 from sglang_omni.profiler.profiler_control import ProfilerControlClient
+from sglang_omni.proto.admin import (
+    ADMIN_NSYS_START_AND_WAIT,
+    ADMIN_PROFILER_STOP_AND_WAIT,
+    AdminResponse,
+)
 from sglang_omni.proto.messages import StreamMessage
+from sglang_omni.proto.messages import ProfilerMode
 from sglang_omni.serve.openai_api import ServerStatus, create_app
 from sglang_omni.serve.protocol import (
     DEFAULT_TTS_BATCH_MAX_ITEMS,
@@ -374,6 +380,7 @@ class StartReq(BaseModel):
     event_dir: str | None = None
     enable_torch: bool = True
     event_buffer_capacity: int | None = Field(default=None, gt=0, strict=True)
+    profile_mode: ProfilerMode | None = None
 
 
 class StopReq(BaseModel):
@@ -384,6 +391,7 @@ class StartRequestProfileReq(BaseModel):
     run_id: str | None = None
     event_dir: str | None = None
     event_buffer_capacity: int | None = Field(default=None, gt=0, strict=True)
+    profile_mode: Literal["M1", "M2", "M3", "M4"] = "M1"
 
 
 def default_event_dir(profiler_dir: str, run_id: str) -> str:
@@ -391,14 +399,90 @@ def default_event_dir(profiler_dir: str, run_id: str) -> str:
 
 
 def mount_profiler_routes(
-    app, profiler_ctl: ProfilerControlClient, profiler_dir: str | None
+    app,
+    profiler_ctl: ProfilerControlClient,
+    profiler_dir: str | None,
+    admin_client: Client | None = None,
 ) -> None:
     auth = admin_auth.make_admin_auth_dependency(admin_auth.resolve_admin_api_key())
     router = APIRouter(dependencies=[Depends(auth)])
 
+    async def stop_stage_profilers(run_id: str | None) -> AdminResponse | None:
+        if admin_client is None:
+            # Compatibility path for embedded users/tests without a coordinator
+            # client. Production serving always supplies admin_client below.
+            await profiler_ctl.broadcast_stop(run_id=run_id)
+            return None
+        else:
+            pass
+        response = await admin_client.admin(
+            ADMIN_PROFILER_STOP_AND_WAIT,
+            {"run_id": run_id},
+            timeout_s=DEFAULT_FINALIZATION_TIMEOUT_SECONDS + 5.0,
+        )
+        if not response["success"]:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "stage profiler finalization failed: "
+                    f"{response.get('message') or response!r}"
+                ),
+            )
+        else:
+            pass
+        return response
+
+    async def stop_coordinator_profiler(run_id: str | None) -> bool:
+        recorder = _get_event_recorder()
+        active = recorder.active_run_id() if recorder.is_active() else None
+        if recorder.is_active() and (run_id is None or active == run_id):
+            recorder.deactivate(run_id=run_id)
+        else:
+            pass
+        if recorder.is_active():
+            return True
+        else:
+            pass
+        return await asyncio.to_thread(
+            recorder.wait_for_finalizations,
+            DEFAULT_FINALIZATION_TIMEOUT_SECONDS,
+        )
+
+    async def stop_and_finalize(run_id: str | None) -> dict[str, object]:
+        coordinator_finalized, stage_response = await asyncio.gather(
+            stop_coordinator_profiler(run_id),
+            stop_stage_profilers(run_id),
+        )
+        if not coordinator_finalized:
+            raise HTTPException(
+                status_code=500,
+                detail="coordinator profiler finalization timed out or failed",
+            )
+        else:
+            pass
+        return {
+            "run_id": run_id,
+            "coordinator_finalized": True,
+            "stage_finalization": stage_response,
+        }
+
     @router.post("/start_profile")
     async def start(req: StartReq):
         run_id = req.run_id or default_run_id()
+        profile_mode: ProfilerMode = req.profile_mode or (
+            "M3" if req.enable_torch else "M1"
+        )
+        if profile_mode == "M3" and not req.enable_torch:
+            raise HTTPException(
+                status_code=400, detail="M3 requires enable_torch=true"
+            )
+        elif profile_mode != "M3" and req.enable_torch and req.profile_mode is not None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{profile_mode} requires enable_torch=false",
+            )
+        else:
+            pass
         event_dir = req.event_dir
         if event_dir is None and profiler_dir is not None:
             event_dir = default_event_dir(profiler_dir, run_id)
@@ -436,6 +520,7 @@ def mount_profiler_routes(
                     event_dir=event_dir,
                     stage="coordinator",
                     event_buffer_capacity=req.event_buffer_capacity,
+                    profile_mode=profile_mode,
                 )
             except RuntimeError as exc:
                 logger.warning(
@@ -460,17 +545,24 @@ def mount_profiler_routes(
             event_buffer_capacity=(
                 req.event_buffer_capacity if event_dir is not None else None
             ),
+            profile_mode=profile_mode,
         )
         return {
             "run_id": run_id,
             "trace_path_template": tpl,
             "event_dir": event_dir,
             "enable_torch": req.enable_torch,
+            "profile_mode": profile_mode,
         }
 
     @router.post("/start_request_profile")
     async def start_request(req: StartRequestProfileReq):
         """Start request-level (JSONL) event profiling only (no torch trace)."""
+        if req.profile_mode == "M3" and admin_client is None:
+            raise HTTPException(
+                status_code=500,
+                detail="M3 request profiling requires the coordinator admin client",
+            )
         run_id = req.run_id or default_run_id()
         event_dir = req.event_dir
         if event_dir is None:
@@ -493,6 +585,7 @@ def mount_profiler_routes(
                 event_dir=event_dir,
                 stage="coordinator",
                 event_buffer_capacity=req.event_buffer_capacity,
+                profile_mode=req.profile_mode,
             )
         except RuntimeError as exc:
             logger.warning(
@@ -512,8 +605,31 @@ def mount_profiler_routes(
             event_dir=event_dir,
             enable_torch=False,
             event_buffer_capacity=req.event_buffer_capacity,
+            profile_mode=req.profile_mode,
         )
-        return {"run_id": run_id, "event_dir": event_dir}
+        nsys_start = None
+        if req.profile_mode == "M3":
+            assert admin_client is not None
+            nsys_start = await admin_client.admin(
+                ADMIN_NSYS_START_AND_WAIT,
+                {"run_id": run_id},
+                timeout_s=10.0,
+            )
+            if not nsys_start["success"]:
+                await stop_and_finalize(run_id)
+                raise HTTPException(
+                    status_code=500,
+                    detail=(
+                        "Nsight capture start failed: "
+                        f"{nsys_start.get('message') or nsys_start!r}"
+                    ),
+                )
+        return {
+            "run_id": run_id,
+            "event_dir": event_dir,
+            "profile_mode": req.profile_mode,
+            "nsys_capture": nsys_start,
+        }
 
     @router.post("/stop_profile")
     async def stop(req: StopReq):
@@ -521,12 +637,9 @@ def mount_profiler_routes(
         run_id = req.run_id
         recorder = _get_event_recorder()
         active = recorder.active_run_id() if recorder.is_active() else None
-        if recorder.is_active() and (run_id is None or active == run_id):
-            recorder.stop(run_id=run_id, wait=False)
-        else:
-            pass
-        await profiler_ctl.broadcast_stop(run_id=run_id)
-        return {"run_id": run_id or active}
+        result = await stop_and_finalize(run_id)
+        result["run_id"] = run_id or active
+        return result
 
     @router.post("/stop_request_profile")
     async def stop_request(req: StopReq):
@@ -534,12 +647,9 @@ def mount_profiler_routes(
         run_id = req.run_id
         recorder = _get_event_recorder()
         active = recorder.active_run_id() if recorder.is_active() else None
-        if recorder.is_active() and (run_id is None or active == run_id):
-            recorder.stop(run_id=run_id, wait=False)
-        else:
-            pass
-        await profiler_ctl.broadcast_stop(run_id=run_id)
-        return {"run_id": run_id or active}
+        result = await stop_and_finalize(run_id)
+        result["run_id"] = run_id or active
+        return result
 
     app.include_router(router)
 
@@ -850,7 +960,12 @@ async def run_server(
             )
             profiler_dir = os.environ.get("SGLANG_TORCH_PROFILER_DIR")
             profiler_ctl = ProfilerControlClient(mp_runner.stage_control_endpoints)
-            mount_profiler_routes(app, profiler_ctl, profiler_dir)
+            mount_profiler_routes(
+                app,
+                profiler_ctl,
+                profiler_dir,
+                admin_client=client,
+            )
             if serves_metrics:
                 add_prometheus_middleware(app)
             else:

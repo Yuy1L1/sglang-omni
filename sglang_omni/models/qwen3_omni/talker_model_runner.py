@@ -15,6 +15,8 @@ from sglang_omni.model_runner.prefill_inputs import (
     OmniPrefillInputs,
     attach_omni_prefill_inputs,
 )
+from sglang_omni.profiler.event_recorder import emit as _emit_event
+from sglang_omni.profiler.event_recorder import get_recorder as _get_event_recorder
 from sglang_omni.scheduling.message import OutgoingMessage, put_messages
 from sglang_omni.scheduling.pending_text_queue import PendingTextTensorQueue
 from sglang_omni.scheduling.sglang_backend.request_data import (
@@ -105,14 +107,13 @@ class QwenTalkerModelRunner(ModelRunner["SGLangARRequestData"]):
     ) -> None:
         del is_lookahead
         del forward_batch
-        del schedule_batch
         if not self.feedback_enabled:
             return
         else:
             pass
 
         self.model.prepare_decode_buffers(requests)
-        self.write_feedback_buffers(requests)
+        self.write_feedback_buffers(requests, schedule_batch)
 
     def post_prefill(
         self,
@@ -144,7 +145,28 @@ class QwenTalkerModelRunner(ModelRunner["SGLangARRequestData"]):
             pass
         # note (ratish): the layer 0 id is staged to the host ahead of the predictor, so the finalize wait covers the sample and not the predictor.
         self.stage_token_ids(result, result.next_token_ids)
-        self.model.code_predictor_forward(layer0_codes, talker_hidden)
+        self.emit_code_predictor_event(
+            "code_predictor_host_start", schedule_batch, requests, phase="prefill"
+        )
+        try:
+            self.model.code_predictor_forward(layer0_codes, talker_hidden)
+        except BaseException:
+            self.emit_code_predictor_event(
+                "code_predictor_host_end",
+                schedule_batch,
+                requests,
+                phase="prefill",
+                status="error",
+            )
+            raise
+        else:
+            self.emit_code_predictor_event(
+                "code_predictor_host_end",
+                schedule_batch,
+                requests,
+                phase="prefill",
+                status="success",
+            )
         self.emit_code_chunks_and_feedback(
             schedule_batch=schedule_batch,
             requests=requests,
@@ -555,21 +577,86 @@ class QwenTalkerModelRunner(ModelRunner["SGLangARRequestData"]):
             pass
         return torch.stack(rows, dim=0)
 
-    def write_feedback_buffers(self, requests: list[SchedulerRequest]) -> None:
+    def write_feedback_buffers(
+        self,
+        requests: list[SchedulerRequest],
+        schedule_batch: ScheduleBatch | None,
+    ) -> None:
         """Every decode row has its next input: the scheduler excludes the rows that do not."""
         feedback_buffer = self.model.feedback_buffer
         embeds: list[torch.Tensor] = []
         for sched_req in requests:
+            data = sched_req.data
+            text_depth_before = len(data.pending_text_queue or ())
+            feedback_depth_before = len(data.pending_feedback_queue or ())
+            used_padding = text_depth_before == 0 and bool(data.thinker_chunks_done)
             combined = self.take_next_decode_input_embed(
                 sched_req=sched_req,
                 device=feedback_buffer.device,
                 dtype=feedback_buffer.dtype,
             )
-            self.append_decode_input_history(sched_req.data, combined)
+            self.append_decode_input_history(data, combined)
             embeds.append(combined)
+            if _get_event_recorder().is_active():
+                batch_id = (
+                    int(schedule_batch.forward_iter)
+                    if schedule_batch is not None
+                    else None
+                )
+                _emit_event(
+                    request_id=sched_req.request_id,
+                    stage=None,
+                    event_name="talker_decode_input_consumed",
+                    metadata={
+                        "batch_id": batch_id,
+                        "iteration_id": batch_id,
+                        "actual_batch_size": len(requests),
+                        "pending_text_depth_before": text_depth_before,
+                        "pending_text_depth_after": len(data.pending_text_queue or ()),
+                        "pending_feedback_depth_before": feedback_depth_before,
+                        "pending_feedback_depth_after": len(
+                            data.pending_feedback_queue or ()
+                        ),
+                        "used_tts_padding": used_padding,
+                    },
+                )
         batch_size = len(embeds)
         feedback_buffer[:batch_size] = torch.stack(embeds, dim=0)
         self.model.feedback_mask[:batch_size] = True
+
+    @staticmethod
+    def emit_code_predictor_event(
+        event_name: str,
+        schedule_batch: ScheduleBatch | None,
+        requests: list[SchedulerRequest],
+        *,
+        phase: str,
+        status: str | None = None,
+    ) -> None:
+        """Emit host enqueue bounds; GPU time comes from an M3 trace."""
+        if not _get_event_recorder().is_active():
+            return
+        else:
+            pass
+        batch_id = (
+            int(schedule_batch.forward_iter) if schedule_batch is not None else None
+        )
+        for request in requests:
+            metadata: dict[str, object] = {
+                "batch_id": batch_id,
+                "iteration_id": batch_id,
+                "actual_batch_size": len(requests),
+                "phase": phase,
+                "timing_semantics": "host_enqueue_wall_interval",
+            }
+            if status is not None:
+                metadata["status"] = status
+            _emit_event(
+                request_id=request.request_id,
+                stage=None,
+                event_name=event_name,
+                metadata=metadata,
+            )
 
     @staticmethod
     def data_has_next_decode_input(data: SGLangARRequestData | None) -> bool:

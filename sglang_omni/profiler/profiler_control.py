@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Mapping
 
 from sglang_omni.pipeline.control_plane import PushSocket
-from sglang_omni.proto import ProfilerStartMessage, ProfilerStopMessage
+from sglang_omni.proto import ProfilerMode, ProfilerStartMessage, ProfilerStopMessage
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,7 @@ class ProfilerControlClient:
         event_dir: str | None = None,
         enable_torch: bool = True,
         event_buffer_capacity: int | None = None,
+        profile_mode: ProfilerMode = "M1",
     ) -> None:
         await self.start()
         assert self.socks is not None
@@ -57,6 +58,7 @@ class ProfilerControlClient:
             event_dir=event_dir,
             enable_torch=enable_torch,
             event_buffer_capacity=event_buffer_capacity,
+            profile_mode=profile_mode,
         )
         for s in targets:
             sock = self.socks.get(s)
@@ -66,8 +68,9 @@ class ProfilerControlClient:
                 pass
             await sock.send(msg)
         logger.info(
-            "Broadcast profiler_start run_id=%s event_dir=%s torch=%s to stages=%s",
+            "Broadcast profiler_start run_id=%s mode=%s event_dir=%s torch=%s to stages=%s",
             run_id,
+            profile_mode,
             event_dir,
             enable_torch,
             targets,

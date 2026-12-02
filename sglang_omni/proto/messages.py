@@ -14,6 +14,8 @@ from sglang_omni.proto.kv_transfer import (
 )
 from sglang_omni.proto.request import StagePayload
 
+ProfilerMode: TypeAlias = Literal["M1", "M2", "M3", "M4"]
+
 
 class DirectCudaIpcTensor(TypedDict):
     path: str
@@ -451,6 +453,7 @@ class ProfilerStartMessage:
     event_dir: str | None = None  # Per-stage JSONL event sink dir for request profiling
     enable_torch: bool = True  # When False, only request-level events are captured
     event_buffer_capacity: int | None = None
+    profile_mode: ProfilerMode = "M1"
 
     def to_dict(self) -> dict[str, str | bool | int | None]:
         message: dict[str, str | bool | int | None] = {
@@ -459,6 +462,7 @@ class ProfilerStartMessage:
             "trace_path_template": self.trace_path_template,
             "event_dir": self.event_dir,
             "enable_torch": self.enable_torch,
+            "profile_mode": self.profile_mode,
         }
         if self.event_buffer_capacity is not None:
             message["event_buffer_capacity"] = self.event_buffer_capacity
@@ -475,12 +479,18 @@ class ProfilerStartMessage:
             raise TypeError("event_buffer_capacity must be a positive integer")
         else:
             pass
+        profile_mode = d.get("profile_mode", "M1")
+        if profile_mode not in ("M1", "M2", "M3", "M4"):
+            raise ValueError("profile_mode must be one of M1, M2, M3, or M4")
+        else:
+            pass
         return cls(
             run_id=d["run_id"],
             trace_path_template=d["trace_path_template"],
             event_dir=d.get("event_dir"),
             enable_torch=bool(d.get("enable_torch", True)),
             event_buffer_capacity=event_buffer_capacity,
+            profile_mode=profile_mode,
         )
 
 

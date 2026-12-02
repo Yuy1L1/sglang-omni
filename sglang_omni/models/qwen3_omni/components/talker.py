@@ -18,6 +18,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import add_prefix
 from sglang.srt.utils.common import async_h2d
+from sglang.srt.utils.nvtx_utils import profile_range
 from torch import nn
 
 from sglang_omni.models.qwen3_omni.components.thinker_model import (
@@ -1972,10 +1973,11 @@ class Qwen3OmniTalker(nn.Module):
         talker_hidden: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Generate residual RVQ codes in batch and mirror outputs into static buffers."""
-        result_codes, summed_embeddings = self.code_predictor_forward_incremental(
-            layer0_codes=layer0_codes,
-            talker_hidden=talker_hidden,
-        )
+        with profile_range("qwen3_omni.code_predictor"):
+            result_codes, summed_embeddings = self.code_predictor_forward_incremental(
+                layer0_codes=layer0_codes,
+                talker_hidden=talker_hidden,
+            )
         return result_codes, summed_embeddings
 
     def precompile_kernels_after_loading(self) -> None:

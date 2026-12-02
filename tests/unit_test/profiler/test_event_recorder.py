@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from sglang_omni.profiler import event_recorder
+from sglang_omni.profiler import event_recorder, event_recorder_writer
 from sglang_omni.profiler.event_recorder import (
     RequestEvent,
     RequestEventBuffer,
@@ -51,6 +51,9 @@ def test_event_dataclass_roundtrip() -> None:
         stage="thinker",
         event_name="first_token",
         timestamp_ns=1234,
+        monotonic_ns=5678,
+        clock="CLOCK_MONOTONIC",
+        host_boot_id="boot-1",
         run_id="run-1",
         pid=99,
         metadata={"chunk_id": 7},
@@ -61,6 +64,9 @@ def test_event_dataclass_roundtrip() -> None:
         "stage": "thinker",
         "event_name": "first_token",
         "timestamp_ns": 1234,
+        "monotonic_ns": 5678,
+        "clock": "CLOCK_MONOTONIC",
+        "host_boot_id": "boot-1",
         "run_id": "run-1",
         "pid": 99,
         "metadata": {"chunk_id": 7},
@@ -257,7 +263,7 @@ def test_model_path_events_keep_wall_and_monotonic_clocks_separate(
     path = recorder.start("model-path", str(tmp_path), "tts_engine")
     monkeypatch.setattr(event_recorder.time, "time_ns", lambda: 2_000_000_000)
     monkeypatch.setattr(event_recorder.time, "monotonic_ns", lambda: 123456)
-    monkeypatch.setattr(event_recorder, "read_host_boot_id", lambda: "boot-test")
+    monkeypatch.setattr(event_recorder_writer, "read_host_boot_id", lambda: "boot-test")
 
     event_recorder.emit_model_path_start("request")
     event_recorder.emit_model_path_end("request", status="success")
@@ -269,6 +275,7 @@ def test_model_path_events_keep_wall_and_monotonic_clocks_separate(
         "model_path_end",
     ]
     assert all(event["timestamp_ns"] == 2_000_000_000 for event in events)
-    assert all(event["metadata"]["monotonic_ns"] == 123456 for event in events)
-    assert all(event["metadata"]["host_boot_id"] == "boot-test" for event in events)
+    assert all(event["monotonic_ns"] == 123456 for event in events)
+    assert all(event["clock"] == "CLOCK_MONOTONIC" for event in events)
+    assert all(event["host_boot_id"] == "boot-test" for event in events)
     assert reconstruct_timelines(path)["request"].total_ms == 0.0

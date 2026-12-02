@@ -18,6 +18,7 @@ import torch
 from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.utils.common import async_h2d, is_pin_memory_available
+from sglang.srt.utils.nvtx_utils import profile_range
 
 from sglang_omni.model_runner.model_worker import ModelWorker
 from sglang_omni.model_runner.prefill_inputs import (
@@ -26,6 +27,8 @@ from sglang_omni.model_runner.prefill_inputs import (
 )
 from sglang_omni.model_runner.sglang_execution import SGLangExecutionBridge
 from sglang_omni.platforms import current_platform
+from sglang_omni.profiler.event_recorder import emit as emit_profile_event
+from sglang_omni.profiler.event_recorder import get_recorder
 from sglang_omni.sampling.seed import (
     SAMPLING_SEED_MASK,
     derive_sampling_seed,
@@ -238,6 +241,53 @@ class ModelRunner(Generic[RequestDataInput]):
         ] = {}
         self.sampling_seed_batch_key: tuple[tuple[str | None, int | None], ...] = ()
         self.sampling_seed_batch_tensor: torch.Tensor | None = None
+
+    def emit_model_forward_event(
+        self,
+        event_name: str,
+        schedule_batch: ScheduleBatch,
+        requests: list[SchedulerRequest],
+        *,
+        is_prefill: bool,
+        status: str | None = None,
+        can_run_cuda_graph: bool | None = None,
+    ) -> None:
+        """Emit one request-correlated view of a shared model-forward batch."""
+        if not get_recorder().is_active():
+            return
+        else:
+            pass
+        batch_size = len(requests)
+        algorithm = schedule_batch.spec_algorithm.name.lower()
+        phase = "prefill" if is_prefill else "decode"
+        batch_id = int(schedule_batch.forward_iter)
+        for request in requests:
+            req = request.data.req
+            metadata: dict[str, object] = {
+                "batch_id": batch_id,
+                "iteration_id": batch_id,
+                "actual_batch_size": batch_size,
+                "phase": phase,
+                "algorithm": algorithm,
+                "input_tokens": len(req.origin_input_ids),
+                "committed_output_tokens": len(req.output_ids),
+                "context_length": req.seqlen,
+                "cached_prompt_tokens": int(req.prefix_len),
+            }
+            if status is not None:
+                metadata["status"] = status
+            else:
+                pass
+            if can_run_cuda_graph is not None:
+                metadata["can_run_cuda_graph"] = can_run_cuda_graph
+            else:
+                pass
+            emit_profile_event(
+                request_id=request.request_id,
+                stage=None,
+                event_name=event_name,
+                metadata=metadata,
+            )
 
     def stage_token_ids(self, result: GenerationBatchResult, ids: torch.Tensor) -> None:
         # Note (wenyao): pinned host copy staged once at sample time so downstream
@@ -688,9 +738,6 @@ class ModelRunner(Generic[RequestDataInput]):
             if is_prefill:
                 self.retained_prefill_input_embeds = None
                 self.before_prefill(forward_batch, schedule_batch, requests)
-                batch_result = self.custom_prefill_forward(
-                    forward_batch, schedule_batch, requests
-                )
             else:
                 self.before_decode(
                     forward_batch,
@@ -698,13 +745,54 @@ class ModelRunner(Generic[RequestDataInput]):
                     requests,
                     is_lookahead=is_lookahead,
                 )
-                batch_result = self.custom_decode_forward(
-                    forward_batch, schedule_batch, requests
+            self.emit_model_forward_event(
+                "model_forward_host_start",
+                schedule_batch,
+                requests,
+                is_prefill=is_prefill,
+            )
+            profile_name = (
+                "omni.model_forward.prefill"
+                if is_prefill
+                else "omni.model_forward.decode"
+            )
+            try:
+                with profile_range(profile_name):
+                    if is_prefill:
+                        batch_result = self.custom_prefill_forward(
+                            forward_batch, schedule_batch, requests
+                        )
+                    else:
+                        batch_result = self.custom_decode_forward(
+                            forward_batch, schedule_batch, requests
+                        )
+                    if batch_result is None:
+                        batch_result = self.tp_worker.forward_batch_generation(
+                            forward_batch
+                        )
+                    else:
+                        pass
+            except BaseException:
+                self.emit_model_forward_event(
+                    "model_forward_host_end",
+                    schedule_batch,
+                    requests,
+                    is_prefill=is_prefill,
+                    status="error",
                 )
-            if batch_result is None:
-                batch_result = self.tp_worker.forward_batch_generation(forward_batch)
+                raise
             else:
-                pass
+                if get_recorder().is_active():
+                    self.emit_model_forward_event(
+                        "model_forward_host_end",
+                        schedule_batch,
+                        requests,
+                        is_prefill=is_prefill,
+                        status="success",
+                        can_run_cuda_graph=batch_result.can_run_cuda_graph,
+                    )
+                else:
+                    pass
             if (
                 self.beam_coordinator is not None
                 and self.beam_coordinator.has_live_groups

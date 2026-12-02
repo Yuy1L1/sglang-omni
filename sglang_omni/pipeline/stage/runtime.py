@@ -52,6 +52,9 @@ from sglang_omni.profiler.comm_trace import emit as _comm_trace
 from sglang_omni.profiler.event_recorder import emit as _emit_event
 from sglang_omni.profiler.event_recorder import get_recorder as _get_recorder
 from sglang_omni.profiler.event_recorder import set_active_stage as _set_active_stage
+from sglang_omni.profiler.event_recorder_types import (
+    DEFAULT_FINALIZATION_TIMEOUT_SECONDS,
+)
 from sglang_omni.proto import (
     AdminMessage,
     AdminOperation,
@@ -70,6 +73,10 @@ from sglang_omni.proto import (
     SubmitMessage,
 )
 from sglang_omni.proto.messages import StreamChunkBatchMessage
+from sglang_omni.proto.admin import (
+    ADMIN_NSYS_START_AND_WAIT,
+    ADMIN_PROFILER_STOP_AND_WAIT,
+)
 from sglang_omni.proto.request import RoutedPayloads
 from sglang_omni.proto.session import SessionOperation, find_session_operation
 from sglang_omni.relay.base import Relay
@@ -96,9 +103,52 @@ _OUTBOX_DRAIN_BATCH_SIZE = 64
 BATCHED_STREAM_CHUNK_BYTES_LIMIT = 16 * 1024
 
 
+def stream_payload_profile(
+    data: object,
+    metadata: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Return bounded, synchronization-free stream payload metadata.
+
+    Tensor shape/numel/nbytes are host-side properties. This helper never
+    inspects tensor values or moves a tensor.
+    """
+    profile: dict[str, object] = {}
+    if isinstance(data, torch.Tensor):
+        profile.update(
+            payload_bytes=int(data.nbytes),
+            payload_numel=int(data.numel()),
+            payload_shape=[int(dim) for dim in data.shape],
+            payload_dtype=str(data.dtype),
+            payload_device=str(data.device),
+        )
+    elif isinstance(data, (bytes, bytearray, memoryview)):
+        profile.update(payload_bytes=len(data), payload_numel=len(data))
+    else:
+        nbytes = getattr(data, "nbytes", None)
+        shape = getattr(data, "shape", None)
+        size = getattr(data, "size", None)
+        if isinstance(nbytes, int):
+            profile["payload_bytes"] = nbytes
+        if isinstance(size, int):
+            profile["payload_numel"] = size
+        if shape is not None:
+            try:
+                profile["payload_shape"] = [int(dim) for dim in shape]
+            except (TypeError, ValueError):
+                pass
+    if isinstance(metadata, Mapping):
+        for key in ("modality", "token_id", "stream"):
+            value = metadata.get(key)
+            if isinstance(value, (str, int, float, bool)) or value is None:
+                profile[key] = value
+    return profile
+
+
 GetNextFn = Callable[[str, object], str | list[str] | None]
 GetStreamDoneTargetsFn = Callable[[str, object], str | list[str] | None]
 SCHEDULER_THREAD_PROFILER_ENV = "SGLANG_TORCH_PROFILER_SCHEDULER_THREAD"
+NSYS_CAPTURE_ENV = "SGLANG_OMNI_NSYS_CAPTURE"
+NSYS_CAPTURE_STAGE_ENV = "SGLANG_OMNI_NSYS_CAPTURE_STAGE"
 # note (Estella Liu): the scheduler thread publishes its id first, so this only guards startup order.
 SCHEDULER_THREAD_READY_TIMEOUT_S = 30.0
 # note (Estella Liu): matches the scheduler's profiler admin timeout, so a queued stop can still export its trace.
@@ -277,6 +327,7 @@ class Stage:
         # note (Estella Liu): shutdown stops new profiler work from queueing; abandoned tells work already in the executor to skip a scheduler being torn down.
         self.profiler_shutdown = threading.Event()
         self.profiler_lane_abandoned = threading.Event()
+        self.nsys_capture_run_id: str | None = None
         self.scheduler_thread: threading.Thread | None = None
         self.outbox_waiter: ThreadPoolExecutor | None = None
         self.outbox_task: asyncio.Task[None] | None = None
@@ -726,6 +777,8 @@ class Stage:
             request_id=chunk.request_id,
             from_stage=from_stage,
             chunk_id=chunk.chunk_id,
+            data=chunk.data,
+            metadata=chunk.metadata,
         )
         _comm_trace(
             "comm_stream_read",
@@ -905,6 +958,8 @@ class Stage:
                 request_id=request_id,
                 from_stage=from_stage,
                 chunk_id=chunk.chunk_id,
+                data=chunk.data,
+                metadata=chunk.metadata,
             )
             await self.route_stream_item_or_fail(request_id, item)
 
@@ -1004,6 +1059,8 @@ class Stage:
                 request_id=msg.request_id,
                 from_stage=msg.from_stage,
                 chunk_id=msg.chunk_id,
+                data=data,
+                metadata=metadata,
             )
             # This branch never reaches CommEngine.read_stream_chunk, so it
             # emits the read event itself. Without it the held-byte accounting
@@ -1060,6 +1117,8 @@ class Stage:
             request_id=msg.request_id,
             from_stage=msg.from_stage,
             chunk_id=msg.chunk_id,
+            data=data,
+            metadata=metadata,
         )
         await self.route_stream_item_or_fail(request_id, item)
 
@@ -1069,12 +1128,18 @@ class Stage:
         request_id: str,
         from_stage: str,
         chunk_id: int | None,
+        data: object,
+        metadata: Mapping[str, object] | None,
     ) -> None:
         _emit_event(
             request_id=request_id,
             stage=self.name,
             event_name="stage_stream_chunk_received",
-            metadata={"from_stage": from_stage, "chunk_id": chunk_id},
+            metadata={
+                "from_stage": from_stage,
+                "chunk_id": chunk_id,
+                **stream_payload_profile(data, metadata),
+            },
         )
 
     async def route_stream_item_or_fail(
@@ -1425,6 +1490,12 @@ class Stage:
 
     async def run_admin_operation(self, operation: AdminOperation) -> AdminResult:
         try:
+            if operation.action == ADMIN_PROFILER_STOP_AND_WAIT:
+                return await self.stop_profiler_and_wait(operation)
+            elif operation.action == ADMIN_NSYS_START_AND_WAIT:
+                return await self.start_nsys_and_wait(operation)
+            else:
+                pass
             handler = getattr(self.scheduler, "admin", None)
             if handler is None:
                 return self.admin_result(
@@ -1456,6 +1527,128 @@ class Stage:
                 message=str(exc),
                 error=str(exc),
             )
+
+    async def stop_profiler_and_wait(
+        self, operation: AdminOperation
+    ) -> AdminResult:
+        """Stop this stage's profiler and acknowledge durable finalization.
+
+        Co-located stages share one process-local recorder.  Every stage first
+        releases its membership; whichever stage releases the final membership
+        waits for the writer/status sidecar.  Earlier stage acknowledgements are
+        safe because the coordinator waits for every targeted stage result.
+        """
+        run_id_value = operation.payload.get("run_id")
+        run_id = None if run_id_value is None else str(run_id_value)
+        recorder = _get_recorder()
+        active_run_id = recorder.active_run_id() if recorder.is_active() else None
+        if run_id is not None and active_run_id not in (None, run_id):
+            return self.admin_result(
+                operation,
+                success=False,
+                message=(
+                    f"active profiler run is {active_run_id!r}, not {run_id!r}"
+                ),
+                error="profiler run_id mismatch",
+            )
+        else:
+            pass
+
+        self.on_profiler_stop(ProfilerStopMessage(run_id=run_id))
+        if (
+            self.profiler_operation_queue is not None
+            and self.profiler_operation_worker is not None
+            and not self.profiler_operation_worker.done()
+        ):
+            await asyncio.wait_for(
+                self.profiler_operation_queue.join(),
+                timeout=PROFILER_SHUTDOWN_DRAIN_TIMEOUT_S,
+            )
+        else:
+            pass
+
+        # If another co-located stage remains active, its later acknowledgement
+        # will perform the final wait.  Once inactive, this stage must not reply
+        # until the event file and run_status sidecar are durable.
+        finalized = True
+        if not recorder.is_active():
+            timeout_s = float(
+                DEFAULT_FINALIZATION_TIMEOUT_SECONDS
+                if operation.timeout_s is None
+                else min(
+                    DEFAULT_FINALIZATION_TIMEOUT_SECONDS,
+                    max(0.0, operation.timeout_s),
+                )
+            )
+            finalized = await asyncio.to_thread(
+                recorder.wait_for_finalizations,
+                timeout_s,
+            )
+        else:
+            pass
+        if not finalized:
+            return self.admin_result(
+                operation,
+                success=False,
+                message="request profiler finalization timed out or failed",
+                error="request profiler finalization incomplete",
+            )
+        else:
+            pass
+        return self.admin_result(
+            operation,
+            success=True,
+            message="request profiler stopped",
+            data={
+                "run_id": run_id,
+                "event_storage_finalized": not recorder.is_active(),
+            },
+        )
+
+    async def start_nsys_and_wait(self, operation: AdminOperation) -> AdminResult:
+        """Acknowledge M3 capture only after request-event recording is active."""
+        run_id_value = operation.payload.get("run_id")
+        if run_id_value is None:
+            return self.admin_result(
+                operation,
+                success=False,
+                message="run_id is required for Nsight capture",
+                error="missing run_id",
+            )
+        run_id = str(run_id_value)
+        recorder = _get_recorder()
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while (
+            (not recorder.is_active() or recorder.active_run_id() != run_id)
+            and asyncio.get_running_loop().time() < deadline
+        ):
+            await asyncio.sleep(0.01)
+        if not recorder.is_active() or recorder.active_run_id() != run_id:
+            return self.admin_result(
+                operation,
+                success=False,
+                message=f"request event recorder did not start run {run_id!r}",
+                error="request profiler start incomplete",
+            )
+        if self.is_nsys_capture_stage():
+            try:
+                self.start_nsys_capture(run_id)
+            except Exception as exc:
+                return self.admin_result(
+                    operation,
+                    success=False,
+                    message=str(exc),
+                    error=str(exc),
+                )
+        return self.admin_result(
+            operation,
+            success=True,
+            message="M3 request profiling started",
+            data={
+                "run_id": run_id,
+                "nsys_capture_stage": self.is_nsys_capture_stage(),
+            },
+        )
 
     def admin_result_from_outcome(
         self, operation: AdminOperation, outcome: object
@@ -2318,6 +2511,7 @@ class Stage:
                     metadata.get("modality") if isinstance(metadata, dict) else None
                 ),
                 "transport": "local_object",
+                **stream_payload_profile(data, metadata),
             },
         )
         self.record_local_stream_target(request_id, target)
@@ -2380,6 +2574,7 @@ class Stage:
                     metadata.get("modality") if isinstance(metadata, dict) else None
                 ),
                 "transport": "inline",
+                **stream_payload_profile(data, metadata),
             },
         )
         self.comm.router.note_transport_choice("stream", target, "inline")
@@ -2464,6 +2659,7 @@ class Stage:
                     "chunk_id": chunk_id,
                     "modality": chunk_modality,
                     "transport": "torch_cuda_ipc",
+                    **stream_payload_profile(data, metadata),
                 },
             )
             # This branch skips the stream send worker and router.outbound_stream,
@@ -2503,6 +2699,7 @@ class Stage:
                 "chunk_id": chunk_id,
                 "modality": chunk_modality,
                 "transport": transport_kind.value,
+                **stream_payload_profile(data, metadata),
             },
         )
         await self.comm.send_stream_chunk(
@@ -2853,6 +3050,47 @@ class Stage:
                 TorchProfiler.start(template, run_id=run_id)
         else:
             pass
+
+    def is_nsys_capture_stage(self) -> bool:
+        """Whether this stage owns the process-wide Nsight capture trigger."""
+        return (
+            os.environ.get(NSYS_CAPTURE_ENV) == "1"
+            and self.name == os.environ.get(NSYS_CAPTURE_STAGE_ENV, "thinker")
+            and self.gpu_id is not None
+        )
+
+    def start_nsys_capture(self, run_id: str) -> None:
+        """Start a cudaProfilerApi capture from the profiler control path."""
+        if self.nsys_capture_run_id is not None:
+            if self.nsys_capture_run_id == run_id:
+                return
+            raise RuntimeError(
+                f"Nsight capture {self.nsys_capture_run_id!r} is already active"
+            )
+        result = torch.cuda.cudart().cudaProfilerStart()
+        if result not in (None, 0):
+            raise RuntimeError(f"cudaProfilerStart failed with CUDA status {result}")
+        self.nsys_capture_run_id = run_id
+        logger.info(
+            "Stage %s started cudaProfilerApi capture for run_id=%s",
+            self.name,
+            run_id,
+        )
+
+    def stop_nsys_capture(self, run_id: str | None) -> None:
+        """Stop a capture without synchronizing the device."""
+        active = self.nsys_capture_run_id
+        if active is None or (run_id is not None and active != run_id):
+            return
+        result = torch.cuda.cudart().cudaProfilerStop()
+        if result not in (None, 0):
+            raise RuntimeError(f"cudaProfilerStop failed with CUDA status {result}")
+        self.nsys_capture_run_id = None
+        logger.info(
+            "Stage %s stopped cudaProfilerApi capture for run_id=%s",
+            self.name,
+            active,
+        )
         if msg.event_dir is not None:
             try:
                 _get_recorder().start(
@@ -2860,6 +3098,7 @@ class Stage:
                     event_dir=msg.event_dir,
                     stage=self.name,
                     event_buffer_capacity=msg.event_buffer_capacity,
+                    profile_mode=msg.profile_mode,
                 )
             except Exception:
                 logger.warning(
@@ -2931,6 +3170,10 @@ class Stage:
 
     def on_profiler_stop(self, msg: ProfilerStopMessage) -> None:
         # run_id=None is a wildcard (stop whatever's active).
+        if self.is_nsys_capture_stage():
+            self.stop_nsys_capture(msg.run_id)
+        else:
+            pass
         mode = self.torch_profiler_mode()
         if mode == "scheduler_sibling":
             pass

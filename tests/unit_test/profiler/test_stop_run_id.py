@@ -49,6 +49,7 @@ def test_profiler_start_message_capacity_round_trip_and_legacy_payload() -> None
         event_dir="/tmp/performance_test/events",
         enable_torch=False,
         event_buffer_capacity=1500,
+        profile_mode="M2",
     )
 
     payload = message.to_dict()
@@ -56,6 +57,7 @@ def test_profiler_start_message_capacity_round_trip_and_legacy_payload() -> None
 
     assert isinstance(round_trip, ProfilerStartMessage)
     assert round_trip.event_buffer_capacity == 1500
+    assert round_trip.profile_mode == "M2"
 
     legacy_message = parse_message(
         {
@@ -69,4 +71,5 @@ def test_profiler_start_message_capacity_round_trip_and_legacy_payload() -> None
 
     assert isinstance(legacy_message, ProfilerStartMessage)
     assert legacy_message.event_buffer_capacity is None
+    assert legacy_message.profile_mode == "M1"
     assert "event_buffer_capacity" not in legacy_message.to_dict()

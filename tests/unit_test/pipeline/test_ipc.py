@@ -1207,6 +1207,7 @@ def test_profiler_start_routes_pass_event_buffer_capacity(
             stage: str,
             *,
             event_buffer_capacity: int | None = None,
+            profile_mode: str = "M1",
         ) -> str:
             self.capacities.append(event_buffer_capacity)
             return "/tmp/events.jsonl"
@@ -1224,6 +1225,7 @@ def test_profiler_start_routes_pass_event_buffer_capacity(
             event_dir: str | None = None,
             enable_torch: bool = True,
             event_buffer_capacity: int | None = None,
+            profile_mode: str = "M1",
         ) -> None:
             self.capacities.append(event_buffer_capacity)
 

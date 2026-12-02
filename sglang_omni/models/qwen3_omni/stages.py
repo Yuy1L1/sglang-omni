@@ -19,6 +19,7 @@ import torch
 import torch.nn.functional as F
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.utils.nvtx_utils import profile_range
 from transformers import AutoConfig
 
 from sglang_omni.models.qwen3_omni.bootstrap import create_thinker_scheduler
@@ -1092,12 +1093,13 @@ def create_image_encoder_executor(
             metadata={"modality": "image", "batch_size": 1},
         )
         try:
-            return run_single_encoder_payload(
-                payload,
-                stage_name=IMAGE_STAGE,
-                model=model,
-                cache=cache,
-            )
+            with profile_range("qwen3_omni.image_encoder"):
+                return run_single_encoder_payload(
+                    payload,
+                    stage_name=IMAGE_STAGE,
+                    model=model,
+                    cache=cache,
+                )
         finally:
             _emit_event(
                 request_id=payload.request_id,
@@ -1115,11 +1117,12 @@ def create_image_encoder_executor(
                 metadata={"modality": "image", "batch_size": len(payloads)},
             )
         try:
-            return batch_image_encoder_payloads(
-                payloads,
-                model=model,
-                cache=cache,
-            )
+            with profile_range("qwen3_omni.image_encoder"):
+                return batch_image_encoder_payloads(
+                    payloads,
+                    model=model,
+                    cache=cache,
+                )
         finally:
             for p in payloads:
                 _emit_event(
@@ -1173,12 +1176,13 @@ def create_audio_encoder_executor(
             metadata={"modality": "audio", "batch_size": 1},
         )
         try:
-            return run_single_encoder_payload(
-                payload,
-                stage_name=AUDIO_STAGE,
-                model=model,
-                cache=cache,
-            )
+            with profile_range("qwen3_omni.audio_encoder"):
+                return run_single_encoder_payload(
+                    payload,
+                    stage_name=AUDIO_STAGE,
+                    model=model,
+                    cache=cache,
+                )
         finally:
             _emit_event(
                 request_id=payload.request_id,
@@ -1196,11 +1200,12 @@ def create_audio_encoder_executor(
                 metadata={"modality": "audio", "batch_size": len(payloads)},
             )
         try:
-            return batch_audio_encoder_payloads(
-                payloads,
-                model=model,
-                cache=cache,
-            )
+            with profile_range("qwen3_omni.audio_encoder"):
+                return batch_audio_encoder_payloads(
+                    payloads,
+                    model=model,
+                    cache=cache,
+                )
         finally:
             for p in payloads:
                 _emit_event(

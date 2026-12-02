@@ -237,10 +237,46 @@ def assess_completeness(
 def load_events(
     source: str | Path | Iterable[str | Path],
 ) -> list[dict[str, JsonValue]]:
-    """Return all events sorted by ``timestamp_ns`` (stable)."""
+    """Return all events sorted by their wall timestamps (stable)."""
     events = list(iter_events(source))
     events.sort(key=lambda e: e.get("timestamp_ns", 0))
     return events
+
+
+def events_share_monotonic_clock(events: list[dict[str, JsonValue]]) -> bool:
+    """Return whether every event has a comparable same-boot monotonic timestamp."""
+    if not events:
+        return False
+    else:
+        pass
+    boot_ids: set[str] = set()
+    for event in events:
+        monotonic_ns = event.get("monotonic_ns")
+        boot_id = event.get("host_boot_id")
+        if (
+            event.get("clock") != "CLOCK_MONOTONIC"
+            or not isinstance(monotonic_ns, int)
+            or isinstance(monotonic_ns, bool)
+            or not isinstance(boot_id, str)
+            or not boot_id
+        ):
+            return False
+        else:
+            boot_ids.add(boot_id)
+    return len(boot_ids) == 1
+
+
+def event_timestamp_ns(
+    event: dict[str, JsonValue], *, use_monotonic: bool
+) -> int:
+    """Return one event timestamp in the timeline's selected clock domain."""
+    field_name = "monotonic_ns" if use_monotonic else "timestamp_ns"
+    timestamp = event.get(field_name)
+    if not isinstance(timestamp, int) or isinstance(timestamp, bool):
+        raise ValueError(f"event has invalid {field_name}")
+    else:
+        pass
+    return timestamp
 
 
 # ---------------------------------------------------------------------------
@@ -256,12 +292,20 @@ class RequestTimeline:
     events: list[dict[str, JsonValue]] = field(default_factory=list)
 
     @property
+    def uses_monotonic_clock(self) -> bool:
+        return events_share_monotonic_clock(self.events)
+
+    def event_timestamp_ns(self, event: dict[str, JsonValue]) -> int:
+        """Return an event timestamp comparable within this request timeline."""
+        return event_timestamp_ns(event, use_monotonic=self.uses_monotonic_clock)
+
+    @property
     def t0_ns(self) -> int | None:
         if not self.events:
             return None
         else:
             pass
-        return self.events[0]["timestamp_ns"]
+        return self.event_timestamp_ns(self.events[0])
 
     @property
     def t_end_ns(self) -> int | None:
@@ -269,7 +313,7 @@ class RequestTimeline:
             return None
         else:
             pass
-        return self.events[-1]["timestamp_ns"]
+        return self.event_timestamp_ns(self.events[-1])
 
     @property
     def total_ms(self) -> float:
@@ -293,7 +337,7 @@ class RequestTimeline:
         result: list[dict[str, JsonValue]] = []
         for ev in self.events:
             out = dict(ev)
-            out["t_rel_ms"] = (ev["timestamp_ns"] - t0) / 1e6
+            out["t_rel_ms"] = (self.event_timestamp_ns(ev) - t0) / 1e6
             result.append(out)
         return result
 
@@ -311,10 +355,18 @@ def reconstruct_timelines(
         else:
             pass
         grouped[rid].append(ev)
-    return {
-        rid: RequestTimeline(request_id=rid, events=evts)
-        for rid, evts in grouped.items()
-    }
+    timelines: dict[str, RequestTimeline] = {}
+    for request_id, request_events in grouped.items():
+        use_monotonic = events_share_monotonic_clock(request_events)
+        request_events.sort(
+            key=lambda event: event_timestamp_ns(
+                event, use_monotonic=use_monotonic
+            )
+        )
+        timelines[request_id] = RequestTimeline(
+            request_id=request_id, events=request_events
+        )
+    return timelines
 
 
 # ---------------------------------------------------------------------------
@@ -333,6 +385,36 @@ _STAGE_INTERVAL_EVENTS = (
     ("scheduler_request_build_end", "scheduler_queue_enter"),
     ("scheduler_queue_enter", "scheduler_prefill_start"),
     ("scheduler_prefill_start", "scheduler_prefill_end"),
+    ("scheduler_batch_execution_start", "scheduler_batch_execution_end"),
+    ("scheduler_batch_launch_start", "scheduler_batch_launch_end"),
+    ("scheduler_batch_resolve_start", "scheduler_batch_resolve_end"),
+    ("model_forward_host_start", "model_forward_host_end"),
+    ("code_predictor_host_start", "code_predictor_host_end"),
+    ("talker_thinker_starvation_start", "talker_thinker_starvation_end"),
+    ("code2wav_decode_start", "code2wav_decode_end"),
+    ("response_serialization_start", "response_serialization_end"),
+    ("spec_target_prefill_start", "spec_target_prefill_end"),
+    (
+        "spec_draft_context_initialization_start",
+        "spec_draft_context_initialization_end",
+    ),
+    (
+        "spec_draft_input_preparation_start",
+        "spec_draft_input_preparation_end",
+    ),
+    ("spec_draft_model_forward_start", "spec_draft_model_forward_end"),
+    (
+        "spec_target_verify_preparation_start",
+        "spec_target_verify_preparation_end",
+    ),
+    ("spec_target_verification_start", "spec_target_verification_end"),
+    ("spec_acceptance_sampling_start", "spec_acceptance_sampling_end"),
+    (
+        "spec_target_kv_bookkeeping_start",
+        "spec_target_kv_bookkeeping_end",
+    ),
+    ("spec_draft_kv_update_start", "spec_draft_kv_update_end"),
+    ("spec_output_processing_start", "spec_output_processing_end"),
     ("scheduler_prefill_end", "stage_complete"),
     ("scheduler_prefill_start", "stage_first_stream_chunk_sent"),
     ("scheduler_prefill_start", "scheduler_first_emit"),
@@ -430,7 +512,7 @@ def compute_stage_intervals(
         for ev in tl.events:
             name = ev.get("event_name")
             stage = ev.get("stage", "unknown")
-            ts = int(ev.get("timestamp_ns", 0))
+            ts = tl.event_timestamp_ns(ev)
             # An event may be both opener and closer (chained intervals).
             if name in opens_to_pairs:
                 for opener, closer in opens_to_pairs[name]:
@@ -548,7 +630,7 @@ def hop_breakdown(
         for ev in tl.events:
             name = ev.get("event_name")
             md = ev.get("metadata") or {}
-            ts = int(ev.get("timestamp_ns", 0))
+            ts = tl.event_timestamp_ns(ev)
             stage = ev.get("stage", "unknown")
             if name == "stage_hop_sent":
                 dst = md.get("to_stage", "?")

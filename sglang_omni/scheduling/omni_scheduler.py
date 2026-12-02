@@ -73,6 +73,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import DynamicGradMode, broadcast_pyobj
+from sglang.srt.utils.nvtx_utils import profile_range
 from typing_extensions import TypedDict
 
 from sglang_omni.admission import (
@@ -95,6 +96,7 @@ from sglang_omni.profiler.event_recorder import (
     emit_model_path_start as _emit_model_path_start,
 )
 from sglang_omni.profiler.event_recorder import get_active_stage as _get_active_stage
+from sglang_omni.profiler.event_recorder import get_recorder as _get_event_recorder
 from sglang_omni.proto.admin import (
     ADMIN_CONTINUE_GENERATION,
     ADMIN_DESTROY_WEIGHTS_UPDATE_GROUP,
@@ -3093,7 +3095,28 @@ class OmniScheduler(Generic[RequestDataT]):
             self.hold_verify_token_logprobs(batch, result)
         else:
             pass
-        _Upstream.process_batch_result(self, batch, result)
+        if _get_event_recorder().active_profile_mode() == "M2":
+            self.emit_batch_execution_event(batch, "spec_output_processing_start")
+        else:
+            pass
+        try:
+            _Upstream.process_batch_result(self, batch, result)
+        except BaseException:
+            if _get_event_recorder().active_profile_mode() == "M2":
+                self.emit_batch_execution_event(
+                    batch, "spec_output_processing_end", status="error"
+                )
+            else:
+                pass
+            raise
+        else:
+            if _get_event_recorder().active_profile_mode() == "M2":
+                self.emit_batch_execution_event(
+                    batch, "spec_output_processing_end", status="success"
+                )
+            else:
+                pass
+        self.emit_speculative_iteration_result(batch, result)
         # note (Richard Wang): cache prompt before blocking tail inserts
         for req in batch.reqs:
             if req.output_ids and getattr(
@@ -3102,6 +3125,80 @@ class OmniScheduler(Generic[RequestDataT]):
                 req.skip_radix_cache_insert = True
             else:
                 pass
+
+    def emit_speculative_iteration_result(
+        self,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+    ) -> None:
+        """Emit M2 acceptance counts after the existing asynchronous D2H resolves."""
+        recorder = _get_event_recorder()
+        if recorder.active_profile_mode() != "M2" or result.accept_lens is None:
+            return
+        else:
+            pass
+        if not result.accept_lens.is_cpu:
+            return
+        else:
+            pass
+        accept_lens = result.accept_lens.tolist()
+        accepted_drafts = result.num_correct_drafts_per_req_cpu
+        if accepted_drafts is None:
+            accepted_drafts = [
+                committed - result.num_non_draft_tokens_per_req
+                for committed in accept_lens
+            ]
+        else:
+            pass
+        verify_width = int(result.speculative_num_draft_tokens or 0)
+        proposed_drafts = max(
+            verify_width - result.num_non_draft_tokens_per_req,
+            0,
+        )
+        block_accept_lens = (
+            result.block_accept_lens.tolist()
+            if result.block_accept_lens is not None
+            and result.block_accept_lens.is_cpu
+            else None
+        )
+        batch_size = len(batch.reqs)
+        algorithm = batch.spec_algorithm.name.lower()
+        batch_id = int(batch.forward_iter)
+        for index, req in enumerate(batch.reqs):
+            accepted = int(accepted_drafts[index])
+            committed = int(accept_lens[index])
+            metadata: dict[str, object] = {
+                "batch_id": batch_id,
+                "iteration_id": batch_id,
+                "actual_batch_size": batch_size,
+                "algorithm": algorithm,
+                "phase": "decode",
+                "context_length": req.seqlen,
+                "verify_width": verify_width,
+                "proposed_draft_tokens": proposed_drafts,
+                "accepted_draft_tokens": accepted,
+                "committed_output_tokens": committed,
+                "non_draft_committed_tokens": (
+                    result.num_non_draft_tokens_per_req
+                ),
+                "acceptance_rate": (
+                    accepted / proposed_drafts if proposed_drafts else None
+                ),
+                "verification_count": 1,
+                "can_run_cuda_graph": bool(result.can_run_cuda_graph),
+                "accepted_count_excludes_bonus": True,
+                "committed_count_includes_bonus": True,
+            }
+            if block_accept_lens is not None:
+                metadata["block_accept_length"] = int(block_accept_lens[index])
+            else:
+                pass
+            _emit_event(
+                request_id=req.rid,
+                stage=None,
+                event_name="spec_iteration_result",
+                metadata=metadata,
+            )
 
     def stamp_batch_launch(self, batch) -> None:
         """Mirror upstream per-forward bookkeeping for custom runner paths."""
@@ -3127,20 +3224,31 @@ class OmniScheduler(Generic[RequestDataT]):
         del pp_proxy_tensors
         self.emit_prefill_start_for_batch(batch)
         self.stamp_batch_launch(batch)
-        if not batch.spec_algorithm.is_none():
-            result = self.run_speculative_batch(batch)
-            if not self.enable_overlap:
-                self.emit_prefill_end_for_batch(batch)
-            else:
-                pass
-            return result
+        self.emit_batch_execution_event(batch, "scheduler_batch_execution_start")
+        try:
+            with profile_range("omni.scheduler.batch_execution"):
+                if not batch.spec_algorithm.is_none():
+                    result = self.run_speculative_batch(batch)
+                    if not self.enable_overlap:
+                        self.emit_prefill_end_for_batch(batch)
+                    else:
+                        pass
+                else:
+                    sched_output = self.build_sched_output(batch)
+                    mr_output = self.model_runner.execute(sched_output)
+                    self.emit_prefill_end_for_batch(batch)
+                    self.emit_stream_output(sched_output, mr_output)
+                    result = self.make_batch_result(mr_output)
+        except BaseException:
+            self.emit_batch_execution_event(
+                batch, "scheduler_batch_execution_end", status="error"
+            )
+            raise
         else:
-            pass
-        sched_output = self.build_sched_output(batch)
-        mr_output = self.model_runner.execute(sched_output)
-        self.emit_prefill_end_for_batch(batch)
-        self.emit_stream_output(sched_output, mr_output)
-        return self.make_batch_result(mr_output)
+            self.emit_batch_execution_event(
+                batch, "scheduler_batch_execution_end", status="success"
+            )
+            return result
 
     def hold_verify_token_logprobs(
         self, batch: ScheduleBatch, result: GenerationBatchResult
@@ -3437,7 +3545,23 @@ class OmniScheduler(Generic[RequestDataT]):
         self.emit_prefill_start_for_batch(batch)
         self.stamp_batch_launch(batch)
         sched_output = self.build_sched_output(batch)
-        pending_step = self.model_runner.execute_launch(sched_output)
+        self.emit_batch_execution_event(batch, "scheduler_batch_execution_start")
+        self.emit_batch_execution_event(batch, "scheduler_batch_launch_start")
+        try:
+            with profile_range("omni.scheduler.batch_launch"):
+                pending_step = self.model_runner.execute_launch(sched_output)
+        except BaseException:
+            self.emit_batch_execution_event(
+                batch, "scheduler_batch_launch_end", status="error"
+            )
+            self.emit_batch_execution_event(
+                batch, "scheduler_batch_execution_end", status="error"
+            )
+            raise
+        else:
+            self.emit_batch_execution_event(
+                batch, "scheduler_batch_launch_end", status="success"
+            )
         return sched_output, pending_step
 
     def run_batch_resolve(self, batch, sched_output, pending_step, skip_rids=()):
@@ -3449,7 +3573,26 @@ class OmniScheduler(Generic[RequestDataT]):
         live batch carries no token side channel under the upstream FutureMap
         contract.
         """
-        mr_output = self.model_runner.execute_resolve(pending_step)
+        self.emit_batch_execution_event(batch, "scheduler_batch_resolve_start")
+        try:
+            with profile_range("omni.scheduler.batch_resolve"):
+                mr_output = self.model_runner.execute_resolve(pending_step)
+        except BaseException:
+            self.emit_batch_execution_event(
+                batch, "scheduler_batch_resolve_end", status="error"
+            )
+            self.emit_batch_execution_event(
+                batch, "scheduler_batch_execution_end", status="error"
+            )
+            raise
+        else:
+            status = "success" if mr_output is not None else "empty"
+            self.emit_batch_execution_event(
+                batch, "scheduler_batch_resolve_end", status=status
+            )
+            self.emit_batch_execution_event(
+                batch, "scheduler_batch_execution_end", status=status
+            )
         if mr_output is None:
             return _FAILED_BATCH_RESULT
         else:
@@ -3478,6 +3621,47 @@ class OmniScheduler(Generic[RequestDataT]):
             self.emit_request_error(req.rid, error)
             self.emit_model_path_end_once(req.rid, status="error")
             self.abort(req.rid, defer_running_cleanup=False)
+
+    def emit_batch_execution_event(
+        self,
+        batch: ScheduleBatch,
+        event_name: str,
+        *,
+        status: str | None = None,
+    ) -> None:
+        """Emit request views of a scheduler batch without synchronizing devices."""
+        if not _get_event_recorder().is_active():
+            return
+        else:
+            pass
+        batch_id = int(batch.forward_iter)
+        phase = "prefill" if batch.forward_mode.is_extend() else "decode"
+        algorithm = batch.spec_algorithm.name.lower()
+        batch_size = len(batch.reqs)
+        scheduled_input_tokens = int(batch.extend_num_tokens or batch_size)
+        for req in batch.reqs:
+            metadata: dict[str, object] = {
+                "batch_id": batch_id,
+                "iteration_id": batch_id,
+                "actual_batch_size": batch_size,
+                "phase": phase,
+                "algorithm": algorithm,
+                "scheduled_input_tokens": scheduled_input_tokens,
+                "input_tokens": len(req.origin_input_ids),
+                "committed_output_tokens": len(req.output_ids),
+                "context_length": req.seqlen,
+                "cached_prompt_tokens": int(req.prefix_len),
+            }
+            if status is not None:
+                metadata["status"] = status
+            else:
+                pass
+            _emit_event(
+                request_id=req.rid,
+                stage=None,
+                event_name=event_name,
+                metadata=metadata,
+            )
 
     def emit_prefill_start_for_batch(self, batch: ScheduleBatch) -> None:
         """Emit once when a request's first executable batch is selected."""
@@ -5621,10 +5805,51 @@ class OmniScheduler(Generic[RequestDataT]):
     ) -> None:
         if self.stream_chunk_handler is None:
             self.append_stream_chunk_default(req_data, chunk)
+        else:
+            self.stream_chunk_handler(req_data, chunk)
+        if not _get_event_recorder().is_active():
             return
         else:
             pass
-        self.stream_chunk_handler(req_data, chunk)
+        req = getattr(req_data, "req", None)
+        request_id = getattr(req, "rid", None)
+        if not isinstance(request_id, str):
+            return
+        else:
+            pass
+        text_queue = getattr(req_data, "pending_text_queue", None)
+        feedback_queue = getattr(req_data, "pending_feedback_queue", None)
+        stream_chunks = getattr(req_data, "stream_chunks", None)
+        data = getattr(chunk, "data", None)
+        metadata: dict[str, object] = {
+            "from_stage": getattr(chunk, "from_stage", None),
+            "chunk_id": getattr(chunk, "chunk_id", None),
+            "pending_text_depth": len(text_queue) if text_queue is not None else None,
+            "pending_feedback_depth": (
+                len(feedback_queue) if feedback_queue is not None else None
+            ),
+            "stream_queue_depth": (
+                len(stream_chunks) if stream_chunks is not None else None
+            ),
+        }
+        if isinstance(data, torch.Tensor):
+            metadata.update(
+                payload_bytes=int(data.nbytes),
+                payload_numel=int(data.numel()),
+                payload_shape=[int(dim) for dim in data.shape],
+            )
+        chunk_metadata = getattr(chunk, "metadata", None)
+        if isinstance(chunk_metadata, dict):
+            metadata["token_id"] = chunk_metadata.get("token_id")
+            metadata["modality"] = chunk_metadata.get("modality")
+        else:
+            pass
+        _emit_event(
+            request_id=request_id,
+            stage=None,
+            event_name="scheduler_stream_chunk_enqueued",
+            metadata=metadata,
+        )
 
     def mark_stream_done(
         self,

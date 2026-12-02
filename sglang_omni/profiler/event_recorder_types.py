@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextvars
+import functools
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -62,6 +63,9 @@ class RequestEvent:
     stage: str
     event_name: str
     timestamp_ns: int
+    monotonic_ns: int | None = None
+    clock: str | None = None
+    host_boot_id: str | None = None
     run_id: str | None = None
     pid: int | None = None
     metadata: dict[str, JsonValue] = field(default_factory=dict)
@@ -73,6 +77,9 @@ class RequestEvent:
             "stage": self.stage,
             "event_name": self.event_name,
             "timestamp_ns": self.timestamp_ns,
+            "monotonic_ns": self.monotonic_ns,
+            "clock": self.clock,
+            "host_boot_id": self.host_boot_id,
             "run_id": self.run_id,
             "pid": self.pid,
             "metadata": self.metadata,
@@ -91,6 +98,16 @@ class PendingRequestEvent:
     event_name: str
     metadata: dict[str, JsonValue]
     timestamp_ns: int
+    monotonic_ns: int
+
+
+@functools.cache
+def read_host_boot_id() -> str | None:
+    """Read the Linux boot ID once for same-node clock correlation."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
+    except OSError:
+        return None
 
 
 @dataclass(kw_only=True)
@@ -120,6 +137,7 @@ class RecorderRunState:
     path: Path
     status_path: Path
     finalization: RequestEventFinalization
+    profile_mode: str = "M1"
     event_buffer_capacity: int = DEFAULT_EVENT_BUFFER_CAPACITY
     producer_buffers: list[ProducerBuffer] = field(default_factory=list)
     producer_drop_counters: list[ProducerDropCounter] = field(default_factory=list)

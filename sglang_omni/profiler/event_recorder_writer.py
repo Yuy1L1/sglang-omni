@@ -25,6 +25,7 @@ from sglang_omni.profiler.event_recorder_types import (
     RequestEventFinalization,
     get_active_stage,
     json_default,
+    read_host_boot_id,
     snapshot_metadata,
 )
 
@@ -57,6 +58,14 @@ class RequestEventRecorder:
         else:
             pass
         return active_state.run_id
+
+    def active_profile_mode(self) -> str | None:
+        active_state = self.active_state
+        if active_state is None:
+            return None
+        else:
+            pass
+        return active_state.profile_mode
 
     def capture_active_run_timestamp_ns(self) -> tuple[str, int] | None:
         active_state = self.active_state
@@ -152,6 +161,7 @@ class RequestEventRecorder:
         event_name: str,
         metadata: Mapping[str, object] | None = None,
         timestamp_ns: int | None = None,
+        monotonic_ns: int | None = None,
         expected_run_id: str | None = None,
     ) -> None:
         """Append one event without waiting for storage or another producer."""
@@ -205,13 +215,26 @@ class RequestEventRecorder:
                 producer_buffer.incomplete_reasons.add("metadata_truncated")
             else:
                 pass
+            if timestamp_ns is None:
+                captured_timestamp_ns = time.time_ns()
+                captured_monotonic_ns = (
+                    time.monotonic_ns()
+                    if monotonic_ns is None
+                    else monotonic_ns
+                )
+            else:
+                captured_timestamp_ns = timestamp_ns
+                captured_monotonic_ns = monotonic_ns
             request_event = RequestEvent(
                 request_id=request_id,
                 stage=resolved_stage,
                 event_name=event_name,
-                timestamp_ns=(
-                    timestamp_ns if timestamp_ns is not None else time.time_ns()
+                timestamp_ns=captured_timestamp_ns,
+                monotonic_ns=captured_monotonic_ns,
+                clock=(
+                    "CLOCK_MONOTONIC" if captured_monotonic_ns is not None else None
                 ),
+                host_boot_id=read_host_boot_id(),
                 run_id=run_state.run_id,
                 pid=self.pid,
                 metadata=captured_metadata,
@@ -243,8 +266,13 @@ class RequestEventRecorder:
         stage: str,
         *,
         event_buffer_capacity: int | None = None,
+        profile_mode: str = "M1",
     ) -> str:
         """Start or join one process-local run using a fresh output directory."""
+        if profile_mode not in ("M1", "M2", "M3", "M4"):
+            raise ValueError("profile_mode must be one of M1, M2, M3, or M4")
+        else:
+            pass
         if event_buffer_capacity is not None and (
             type(event_buffer_capacity) is not int or event_buffer_capacity <= 0
         ):
@@ -266,6 +294,12 @@ class RequestEventRecorder:
                 ):
                     raise RuntimeError(
                         "co-located stages must use the same event_buffer_capacity"
+                    )
+                else:
+                    pass
+                if profile_mode != active_state.profile_mode:
+                    raise RuntimeError(
+                        "co-located stages must use the same profile_mode"
                     )
                 else:
                     pass
@@ -320,17 +354,78 @@ class RequestEventRecorder:
                 path=event_path,
                 status_path=status_path,
                 finalization=finalization,
+                profile_mode=profile_mode,
                 event_buffer_capacity=(
                     self.event_capacity
                     if event_buffer_capacity is None
                     else event_buffer_capacity
                 ),
             )
+            if profile_mode == "M2":
+                from sglang.srt.speculative.profiling import (
+                    register_speculative_event_callback,
+                )
+
+                register_speculative_event_callback(self.emit_speculative_event)
+            else:
+                pass
             return str(event_path)
+
+    def emit_speculative_event(
+        self,
+        *,
+        operation: str,
+        event_type: str,
+        monotonic_ns: int,
+        metadata: Mapping[str, object],
+    ) -> None:
+        """Adapt SGLang's batch boundary to request-correlated M2 events."""
+        if self.active_profile_mode() != "M2":
+            return
+        else:
+            pass
+        event_metadata = dict(metadata)
+        request_ids_value = event_metadata.pop("request_ids", ())
+        context_lengths_value = event_metadata.pop("context_lengths", ())
+        request_ids = (
+            tuple(request_ids_value)
+            if isinstance(request_ids_value, (list, tuple))
+            else ()
+        )
+        context_lengths = (
+            tuple(context_lengths_value)
+            if isinstance(context_lengths_value, (list, tuple))
+            else ()
+        )
+        if not request_ids:
+            request_ids = ("__idle_batch__",)
+        else:
+            pass
+        for index, request_id in enumerate(request_ids):
+            request_metadata = dict(event_metadata)
+            if index < len(context_lengths):
+                request_metadata["context_length"] = context_lengths[index]
+            else:
+                pass
+            self.emit(
+                request_id=str(request_id),
+                stage=None,
+                event_name=f"spec_{operation}_{event_type}",
+                metadata=request_metadata,
+                monotonic_ns=monotonic_ns,
+            )
 
     def retire_active_state(self, run_state: RecorderRunState) -> None:
         """Deactivate one run and start its only post-stop writer."""
         self.active_state = None
+        if run_state.profile_mode == "M2":
+            from sglang.srt.speculative.profiling import (
+                register_speculative_event_callback,
+            )
+
+            register_speculative_event_callback(None)
+        else:
+            pass
         run_state.active_stages.clear()
         self.draining_state = run_state
         writer_thread = threading.Thread(
@@ -608,6 +703,7 @@ class RequestEventRecorder:
             "pid": self.pid,
             "event_path": str(run_state.path),
             "stages": sorted(run_state.stages),
+            "profile_mode": run_state.profile_mode,
             "event_buffer_capacity": run_state.event_buffer_capacity,
             "accepted_events": run_state.accepted_events,
             "producer_buffer_count": len(run_state.producer_buffers),

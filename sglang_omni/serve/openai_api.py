@@ -82,6 +82,7 @@ from sglang_omni.http.admin_auth import (
 from sglang_omni.http.favicon import register_favicon
 from sglang_omni.proto.admin import AdminResponse
 from sglang_omni.proto.session import SessionLimits
+from sglang_omni.profiler.event_recorder import emit as emit_profile_event
 from sglang_omni.scheduling.types import SpecTokensDetailsDict
 from sglang_omni.serve.diarizations import register_diarizations
 from sglang_omni.serve.openai_errors import generation_error_status_code
@@ -1176,7 +1177,23 @@ async def chat_non_stream(
         sglext=build_sglext(req.return_spec_tokens_details, result.spec_tokens_details),
     )
 
-    return JSONResponse(content=response.model_dump())
+    emit_profile_event(
+        request_id=request_id,
+        stage="coordinator",
+        event_name="response_serialization_start",
+        metadata={"streaming": False},
+    )
+    serialized_response = JSONResponse(content=response.model_dump())
+    emit_profile_event(
+        request_id=request_id,
+        stage="coordinator",
+        event_name="response_serialization_end",
+        metadata={
+            "streaming": False,
+            "serialized_bytes": len(serialized_response.body),
+        },
+    )
+    return serialized_response
 
 
 async def chat_stream(
@@ -1243,6 +1260,7 @@ async def chat_stream_events(
     finish_reason: str | None = None
     final_usage: UsageResponse | None = None
     spec_tokens_details: SpecTokensDetailsDict | None = None
+    serialized_chunk_index = 0
 
     chunk_stream = client.completion_stream(
         gen_req,
@@ -1348,7 +1366,28 @@ async def chat_stream_events(
                 data["choices"][0]["delta"]["segment"] = segment.to_dict()
             else:
                 pass
-            yield f"data: {json.dumps(data)}\n\n"
+            emit_profile_event(
+                request_id=request_id,
+                stage="coordinator",
+                event_name="response_serialization_start",
+                metadata={
+                    "streaming": True,
+                    "chunk_id": serialized_chunk_index,
+                },
+            )
+            serialized_chunk = f"data: {json.dumps(data)}\n\n"
+            emit_profile_event(
+                request_id=request_id,
+                stage="coordinator",
+                event_name="response_serialization_end",
+                metadata={
+                    "streaming": True,
+                    "chunk_id": serialized_chunk_index,
+                    "serialized_characters": len(serialized_chunk),
+                },
+            )
+            serialized_chunk_index += 1
+            yield serialized_chunk
 
     # Finish chunk: empty delta + finish_reason.
     finish_resp = ChatCompletionStreamResponse(

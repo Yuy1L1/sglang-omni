@@ -634,6 +634,7 @@ class Code2WavScheduler(StreamingVocoderBase[Code2WavStreamState, "list[int]"]):
             "context_frames": context,
             "window_frames": new_frames + context,
             "rows": rows,
+            "sample_rate": int(self.sample_rate),
             "active_request_count": len(self.stream_states),
             "threshold_ready_request_count": sum(
                 self.ready(other) >= self.window_new_frames(other)
@@ -812,7 +813,11 @@ class Code2WavScheduler(StreamingVocoderBase[Code2WavStreamState, "list[int]"]):
                 request_id=request_id,
                 stage=None,
                 event_name="code2wav_first_audio",
-                metadata={"samples": int(audio.shape[0])},
+                metadata={
+                    "samples": int(audio.shape[0]),
+                    "sample_rate": int(self.sample_rate),
+                    "audio_seconds": float(audio.shape[0]) / float(self.sample_rate),
+                },
             )
         else:
             pass

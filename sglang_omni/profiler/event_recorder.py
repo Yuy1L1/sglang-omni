@@ -3,11 +3,9 @@
 
 from __future__ import annotations
 
-import functools
 import threading
 import time
 from collections.abc import Iterable, Mapping
-from pathlib import Path
 
 from sglang_omni.profiler.event_recorder_types import (
     DEFAULT_FINALIZATION_TIMEOUT_SECONDS,
@@ -20,6 +18,7 @@ from sglang_omni.profiler.event_recorder_types import (
     active_stage_context,
     get_active_stage,
     json_default,
+    read_host_boot_id,
     reset_active_stage,
     set_active_stage,
     snapshot_metadata,
@@ -80,7 +79,7 @@ class RequestEventBuffer(threading.local):
             pass
         run_state = producer_buffer.run_state
         timestamp_ns = time.time_ns()
-        monotonic_seconds = time.monotonic()
+        monotonic_ns = time.monotonic_ns()
         worker_name = threading.current_thread().name
         try:
             if self.producer_buffer is not producer_buffer:
@@ -113,7 +112,6 @@ class RequestEventBuffer(threading.local):
                             **metadata,
                             **snapshot.metadata,
                             "worker": worker_name,
-                            "monotonic_s": monotonic_seconds,
                         }
                     )
                 except Exception:
@@ -134,6 +132,7 @@ class RequestEventBuffer(threading.local):
                         event_name=event_name,
                         metadata=captured_metadata,
                         timestamp_ns=timestamp_ns,
+                        monotonic_ns=monotonic_ns,
                     )
                 )
                 producer_buffer.pending_event_count += 1
@@ -180,6 +179,9 @@ class RequestEventBuffer(threading.local):
                             stage=resolved_stage,
                             event_name=pending_event.event_name,
                             timestamp_ns=pending_event.timestamp_ns,
+                            monotonic_ns=pending_event.monotonic_ns,
+                            clock="CLOCK_MONOTONIC",
+                            host_boot_id=read_host_boot_id(),
                             run_id=run_state.run_id,
                             pid=get_recorder().pid,
                             metadata=pending_event.metadata,
@@ -212,6 +214,7 @@ def emit(
     event_name: str,
     metadata: Mapping[str, object] | None = None,
     timestamp_ns: int | None = None,
+    monotonic_ns: int | None = None,
 ) -> None:
     """Module-level shortcut for the process recorder."""
     RECORDER.emit(
@@ -220,16 +223,8 @@ def emit(
         event_name=event_name,
         metadata=metadata,
         timestamp_ns=timestamp_ns,
+        monotonic_ns=monotonic_ns,
     )
-
-
-@functools.cache
-def read_host_boot_id() -> str | None:
-    """Read the process boot ID once for model-path events."""
-    try:
-        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
-    except OSError:
-        return None
 
 
 def emit_model_path(event_name: str, request_id: str, **extra: str) -> None:
@@ -241,12 +236,7 @@ def emit_model_path(event_name: str, request_id: str, **extra: str) -> None:
         request_id=request_id,
         stage=None,
         event_name=event_name,
-        metadata={
-            "clock": "CLOCK_MONOTONIC",
-            "host_boot_id": read_host_boot_id(),
-            "monotonic_ns": time.monotonic_ns(),
-            **extra,
-        },
+        metadata=extra,
     )
 
 

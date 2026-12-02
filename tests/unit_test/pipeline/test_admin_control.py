@@ -17,6 +17,7 @@ from sglang_omni.pipeline.control_plane import deserialize_message, serialize_me
 from sglang_omni.pipeline.coordinator import Coordinator
 from sglang_omni.pipeline.stage import runtime as runtime_mod
 from sglang_omni.pipeline.stage.runtime import Stage
+from sglang_omni.proto.admin import ADMIN_PROFILER_STOP_AND_WAIT
 from sglang_omni.proto import (
     AdminMessage,
     AdminOperation,
@@ -171,6 +172,39 @@ def test_admin_messages_round_trip() -> None:
     parsed = parse_message(result.to_dict())
     assert isinstance(parsed, AdminResultMessage)
     assert parsed.result.data["model_path"] == "m"
+
+
+@pytest.mark.asyncio
+async def test_request_profiler_stop_admin_waits_for_status_sidecar(tmp_path) -> None:
+    recorder = runtime_mod._get_recorder()
+    if recorder.is_active():
+        recorder.stop(wait=True)
+    else:
+        recorder.wait_for_finalizations(timeout_seconds=1.0)
+    recorder.start(
+        run_id="request-profile-run",
+        event_dir=str(tmp_path),
+        stage="thinker",
+        profile_mode="M1",
+    )
+    stage = profiler_stage(
+        FakeScheduler(), name="thinker", owner=False, process_has_owner=False
+    )
+    operation = AdminOperation(
+        op_id="stop-profile-op",
+        action=ADMIN_PROFILER_STOP_AND_WAIT,
+        payload={"run_id": "request-profile-run"},
+        target_stages=["thinker"],
+        timeout_s=5.0,
+    )
+
+    result = await asyncio.wait_for(stage.run_admin_operation(operation), timeout=5.0)
+
+    assert result.success is True
+    assert result.data["event_storage_finalized"] is True
+    assert recorder.is_active() is False
+    status_paths = list(tmp_path.glob("run_status_*.json"))
+    assert len(status_paths) == 1
 
 
 def test_omni_scheduler_admin_enqueues_to_scheduler_thread() -> None:
