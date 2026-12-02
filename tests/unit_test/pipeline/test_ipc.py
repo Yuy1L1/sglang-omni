@@ -524,6 +524,9 @@ async def run_launcher_with_fake_runner(
             nonlocal runner_ref
             runners.append(self)
             self.coordinator = StubCoordinator()
+            self.coordinator.admin = AsyncMock(
+                return_value={"success": True}
+            )
             self.stage_control_endpoints = {
                 "preprocessing": "ipc://stage_preprocessing.sock"
             }
@@ -1145,7 +1148,15 @@ async def test_launcher_uses_runner_and_mounts_profiler_routes(
         assert profiler_calls.starts
         assert profiler_calls.starts[0]["enable_torch"] is False
         assert profiler_calls.starts[0]["event_dir"] == str(tmp_path / "events")
-        assert profiler_calls.stops == [{"run_id": None}]
+        from sglang_omni.serve import launcher
+
+        runner.coordinator.admin.assert_awaited_once_with(
+            launcher.ADMIN_PROFILER_STOP_AND_WAIT,
+            {"run_id": None},
+            stages=None,
+            timeout_s=launcher.DEFAULT_FINALIZATION_TIMEOUT_SECONDS + 5.0,
+        )
+        assert profiler_calls.stops == []
     finally:
         rec = get_recorder()
         if rec.is_active():
