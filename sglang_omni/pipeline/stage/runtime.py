@@ -3050,6 +3050,23 @@ class Stage:
                 TorchProfiler.start(template, run_id=run_id)
         else:
             pass
+        if msg.event_dir is not None:
+            try:
+                _get_recorder().start(
+                    run_id=run_id,
+                    event_dir=msg.event_dir,
+                    stage=self.name,
+                    event_buffer_capacity=msg.event_buffer_capacity,
+                    profile_mode=msg.profile_mode,
+                )
+            except Exception:
+                logger.warning(
+                    "Stage %s failed to start request event recorder",
+                    self.name,
+                    exc_info=True,
+                )
+        else:
+            pass
 
     def is_nsys_capture_stage(self) -> bool:
         """Whether this stage owns the process-wide Nsight capture trigger."""
@@ -3091,23 +3108,6 @@ class Stage:
             self.name,
             active,
         )
-        if msg.event_dir is not None:
-            try:
-                _get_recorder().start(
-                    run_id=run_id,
-                    event_dir=msg.event_dir,
-                    stage=self.name,
-                    event_buffer_capacity=msg.event_buffer_capacity,
-                    profile_mode=msg.profile_mode,
-                )
-            except Exception:
-                logger.warning(
-                    "Stage %s failed to start request event recorder",
-                    self.name,
-                    exc_info=True,
-                )
-        else:
-            pass
 
     def scheduler_thread_ready_for_profiler(
         self,
