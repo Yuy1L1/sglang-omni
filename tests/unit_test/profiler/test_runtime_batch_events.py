@@ -282,6 +282,13 @@ def test_m4_scheduler_emits_static_census_and_request_correlated_batch_rows(
     assert batch_event["request_id"] == "r1"
     assert batch_event["metadata"]["actual_batch_size"] == 1
     assert batch_event["metadata"]["target_kv_occupied_tokens"] == 25
+    allocator_event = next(
+        event
+        for event in emitted
+        if event["event_name"] == "memory_allocator_snapshot"
+    )
+    assert allocator_event["request_id"] == "__memory_engine__"
+    assert allocator_event["metadata"]["actual_batch_size"] == 1
     stop_event = next(
         event
         for event in emitted

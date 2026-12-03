@@ -154,3 +154,59 @@ def test_memory_report_flags_unclosed_process_window(tmp_path: Path) -> None:
         {"run_id": "m4-test", "pid": 123, "stage": "thinker"}
     ]
 
+
+def test_m4_timeseries_events_fit_recorder_metadata_limits() -> None:
+    from sglang_omni.profiler.event_recorder_types import snapshot_metadata
+
+    kv_row = {
+        "batch_id": 67,
+        "iteration_id": 67,
+        "actual_batch_size": 4,
+        "phase": "decode",
+        "algorithm": "eagle3",
+        "target_kv_capacity_tokens": 1_926_080,
+        "target_kv_occupied_tokens": 1_856,
+        "target_kv_capacity_bytes": 189_347_659_776,
+        "target_kv_occupied_bytes_estimate": 182_452_224,
+        "draft_kv_capacity_tokens": 1_926_080,
+        "draft_kv_occupied_tokens": 1_856,
+        "draft_kv_capacity_bytes": 189_347_659_776,
+        "draft_kv_occupied_bytes_estimate": 182_452_224,
+        "draft_kv_shares_target_allocator": True,
+        "request_pool_occupied_rows": 4,
+        "context_length": 500,
+        "committed_output_tokens": 32,
+    }
+    allocator_row = {
+        "batch_id": 67,
+        "iteration_id": 67,
+        "actual_batch_size": 4,
+        "phase": "decode",
+        "algorithm": "eagle3",
+        "allocated_bytes": 270_848_304_640,
+        "reserved_bytes": 272_738_811_904,
+        "max_allocated_bytes": 270_967_369_728,
+        "max_reserved_bytes": 272_738_811_904,
+        "inactive_reserved_bytes": 1_890_507_264,
+        "peak_allocator_growth_since_m4_start_bytes": 119_425_536,
+        "cuda_synchronization": False,
+    }
+    process_row = {
+        "batch_id": 67,
+        "iteration_id": 67,
+        "pid": 123,
+        "gpu_id": 0,
+        "nvml_device_id": 0,
+        "nvml_process_used_bytes": 274_341_036_032,
+        "nvml_device_used_bytes": 275_341_770_752,
+        "nvml_device_free_bytes": 13_058_572_288,
+        "nvml_device_total_bytes": 288_400_343_040,
+        "snapshot": "periodic",
+        "sample_interval_batches": 16,
+        "cuda_synchronization": False,
+    }
+
+    assert "__metadata_truncated__" not in snapshot_metadata(kv_row)
+    assert "__metadata_truncated__" not in snapshot_metadata(allocator_row)
+    assert "__metadata_truncated__" not in snapshot_metadata(process_row)
+

@@ -3254,11 +3254,7 @@ class OmniScheduler(Generic[RequestDataT]):
         draft = kv_allocator_snapshot(draft_allocator, role="draft")
         req_pool = request_pool_snapshot(self.req_to_token_pool)
         allocator = torch_allocator_snapshot(self.device)
-        process = (
-            process_memory_snapshot(self.gpu_id)
-            if self._m4_batch_count % 16 == 0
-            else {}
-        )
+        sample_process = self._m4_batch_count % 16 == 0
         phase = "prefill" if batch.forward_mode.is_extend() else "decode"
         algorithm = batch.spec_algorithm.name.lower()
         common: dict[str, object] = {
@@ -3281,6 +3277,24 @@ class OmniScheduler(Generic[RequestDataT]):
             ),
             "draft_kv_shares_target_allocator": draft_allocator is target_allocator,
             "request_pool_occupied_rows": req_pool.get("occupied_rows"),
+        }
+        for req in batch.reqs:
+            _emit_event(
+                request_id=req.rid,
+                stage=None,
+                event_name="memory_batch_snapshot",
+                metadata={
+                    **common,
+                    "context_length": req.seqlen,
+                    "committed_output_tokens": len(req.output_ids),
+                },
+            )
+        allocator_common: dict[str, object] = {
+            "batch_id": int(batch.forward_iter),
+            "iteration_id": int(batch.forward_iter),
+            "actual_batch_size": len(batch.reqs),
+            "phase": phase,
+            "algorithm": algorithm,
             **allocator,
             "peak_allocator_growth_since_m4_start_bytes": (
                 max(
@@ -3292,23 +3306,26 @@ class OmniScheduler(Generic[RequestDataT]):
                 and isinstance(allocator.get("max_allocated_bytes"), int)
                 else None
             ),
-            "peak_allocator_growth_semantics": (
-                "process_allocator_peak_minus_m4_start_allocated; "
-                "not pure temporary activation memory"
-            ),
-            **process,
-            "nvml_sample_interval_batches": 16,
             "cuda_synchronization": False,
         }
-        for req in batch.reqs:
+        _emit_event(
+            request_id="__memory_engine__",
+            stage=None,
+            event_name="memory_allocator_snapshot",
+            metadata=allocator_common,
+        )
+        if sample_process:
             _emit_event(
-                request_id=req.rid,
+                request_id="__memory_engine__",
                 stage=None,
-                event_name="memory_batch_snapshot",
+                event_name="memory_process_snapshot",
                 metadata={
-                    **common,
-                    "context_length": req.seqlen,
-                    "committed_output_tokens": len(req.output_ids),
+                    "batch_id": int(batch.forward_iter),
+                    "iteration_id": int(batch.forward_iter),
+                    **process_memory_snapshot(self.gpu_id),
+                    "snapshot": "periodic",
+                    "sample_interval_batches": 16,
+                    "cuda_synchronization": False,
                 },
             )
 
@@ -3336,10 +3353,6 @@ class OmniScheduler(Generic[RequestDataT]):
                     if isinstance(self._m4_start_allocated_bytes, int)
                     and isinstance(allocator.get("max_allocated_bytes"), int)
                     else None
-                ),
-                "peak_allocator_growth_semantics": (
-                    "process_allocator_peak_minus_m4_start_allocated; "
-                    "not pure temporary activation memory"
                 ),
                 "cuda_synchronization": False,
             },

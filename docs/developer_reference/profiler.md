@@ -263,8 +263,11 @@ python -m sglang_omni.profiler.memory /ssd2/path/to/events \
 ```
 
 It writes `memory_summary.json`, `memory_static.csv`, per-request
-`memory_timeseries.csv`, deduplicated `memory_batch_timeseries.csv`, and
-`memory_component_summary.csv`. A batch time series without its
+`memory_timeseries.csv`, deduplicated `memory_batch_timeseries.csv`,
+`memory_allocator_timeseries.csv`, `memory_process_timeseries.csv`, and
+`memory_component_summary.csv`. KV/request, allocator, and periodic NVML
+samples use separate bounded events so none exceeds the recorder's metadata
+snapshot limit. A batch time series without its
 `memory_static_census_complete` event is reported as incomplete.
 
 ## Full Duplex session Unit metrics

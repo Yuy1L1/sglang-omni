@@ -241,7 +241,6 @@ def torch_allocator_snapshot(device: object) -> dict[str, object]:
             int(module.memory_reserved(device))
             - int(module.memory_allocated(device)),
         ),
-        "semantics": "pytorch_allocator_counters",
     }
 
 
@@ -259,7 +258,6 @@ def process_memory_snapshot(gpu_id: int) -> dict[str, object]:
         "nvml_device_used_bytes": snapshot.device_used_bytes,
         "nvml_device_free_bytes": snapshot.device_free_bytes,
         "nvml_device_total_bytes": snapshot.device_total_bytes,
-        "semantics": "single_sample_nvml_process_and_device_accounting",
     }
 
 
@@ -327,12 +325,27 @@ def build_memory_report(source: str | Path) -> dict[str, Any]:
     static_rows = [
         _event_row(event)
         for event in memory_events
-        if event.get("event_name") != "memory_batch_snapshot"
+        if event.get("event_name")
+        not in {
+            "memory_batch_snapshot",
+            "memory_allocator_snapshot",
+            "memory_process_snapshot",
+        }
     ]
     batch_rows = [
         _event_row(event)
         for event in memory_events
         if event.get("event_name") == "memory_batch_snapshot"
+    ]
+    allocator_rows = [
+        _event_row(event)
+        for event in memory_events
+        if event.get("event_name") == "memory_allocator_snapshot"
+    ]
+    process_rows = [
+        _event_row(event)
+        for event in memory_events
+        if event.get("event_name") == "memory_process_snapshot"
     ]
     batch_engine_rows: list[dict[str, Any]] = []
     seen_batches: set[tuple[object, object, object, object]] = set()
@@ -383,13 +396,13 @@ def build_memory_report(source: str | Path) -> dict[str, Any]:
     ]
     process_start_keys = {
         (row.get("run_id"), row.get("pid"), row.get("stage"))
-        for row in static_rows
+        for row in process_rows
         if row.get("event_name") == "memory_process_snapshot"
         and row.get("snapshot") == "m4_start"
     }
     process_stop_keys = {
         (row.get("run_id"), row.get("pid"), row.get("stage"))
-        for row in static_rows
+        for row in process_rows
         if row.get("event_name") == "memory_process_snapshot"
         and row.get("snapshot") == "m4_stop"
     }
@@ -405,7 +418,7 @@ def build_memory_report(source: str | Path) -> dict[str, Any]:
         integers = [value for value in values if isinstance(value, int)]
         return max(integers) if integers else None
 
-    all_rows = [*static_rows, *batch_rows]
+    all_rows = [*static_rows, *batch_rows, *allocator_rows, *process_rows]
 
     return {
         "semantics": {
@@ -433,6 +446,8 @@ def build_memory_report(source: str | Path) -> dict[str, Any]:
         "static_rows": static_rows,
         "batch_rows": batch_rows,
         "batch_engine_rows": batch_engine_rows,
+        "allocator_rows": allocator_rows,
+        "process_rows": process_rows,
         "component_rows": component_rows,
         "summary": {
             "static_census_count": len(census_keys),
@@ -493,6 +508,12 @@ def main(argv: list[str] | None = None) -> int:
     _write_csv(output_dir / "memory_timeseries.csv", report["batch_rows"])
     _write_csv(
         output_dir / "memory_batch_timeseries.csv", report["batch_engine_rows"]
+    )
+    _write_csv(
+        output_dir / "memory_allocator_timeseries.csv", report["allocator_rows"]
+    )
+    _write_csv(
+        output_dir / "memory_process_timeseries.csv", report["process_rows"]
     )
     _write_csv(
         output_dir / "memory_component_summary.csv", report["component_rows"]
