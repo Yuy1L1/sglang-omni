@@ -193,3 +193,102 @@ def test_m2_acceptance_result_uses_existing_cpu_copy(
     assert first_metadata["committed_output_tokens"] == 4
     assert first_metadata["acceptance_rate"] == 1.0
     assert first_metadata["accepted_count_excludes_bonus"] is True
+
+
+def test_m4_scheduler_emits_static_census_and_request_correlated_batch_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = get_recorder()
+    recorder.start(
+        "runtime-m4",
+        str(tmp_path),
+        "thinker",
+        profile_mode="M4",
+    )
+    emitted: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        "sglang_omni.scheduling.omni_scheduler._emit_event",
+        lambda **event: emitted.append(event),
+    )
+    monkeypatch.setattr(
+        "sglang_omni.scheduling.omni_scheduler.reset_torch_allocator_peaks",
+        lambda device: None,
+    )
+    monkeypatch.setattr(
+        "sglang_omni.scheduling.omni_scheduler.torch_allocator_snapshot",
+        lambda device: {
+            "allocated_bytes": 100,
+            "reserved_bytes": 120,
+            "max_allocated_bytes": 110,
+            "max_reserved_bytes": 120,
+        },
+    )
+    monkeypatch.setattr(
+        "sglang_omni.scheduling.omni_scheduler.process_memory_snapshot",
+        lambda gpu_id: {"gpu_id": gpu_id, "nvml_process_used_bytes": 1000},
+    )
+
+    target_model = torch.nn.Module()
+    target_model.main = torch.nn.Linear(2, 3)
+    target_model.code_predictor = torch.nn.Linear(3, 4)
+    target_runner = SimpleNamespace(model=target_model, graph_memory_usage={})
+    allocator = SimpleNamespace(
+        size=100,
+        available_size=lambda: 75,
+        get_kvcache=lambda: SimpleNamespace(mem_usage=1.0),
+    )
+    req_pool = SimpleNamespace(
+        size=8,
+        available_size=lambda: 6,
+        req_to_token=torch.zeros((9, 16), dtype=torch.int32),
+    )
+    scheduler = SimpleNamespace(
+        _m4_run_id=None,
+        _m4_batch_count=0,
+        device=torch.device("cpu"),
+        gpu_id=0,
+        tp_worker=SimpleNamespace(model_runner=target_runner),
+        draft_worker=None,
+        token_to_kv_pool_allocator=allocator,
+        req_to_token_pool=req_pool,
+    )
+    scheduler.prepare_m4_memory_profile = lambda: (
+        OmniScheduler.prepare_m4_memory_profile(scheduler)
+    )
+
+    OmniScheduler.prepare_m4_memory_profile(scheduler)
+    batch = SimpleNamespace(
+        forward_iter=4,
+        forward_mode=FakeForwardMode(),
+        spec_algorithm=SimpleNamespace(name="NONE"),
+        reqs=[SimpleNamespace(rid="r1", seqlen=20, output_ids=[1, 2])],
+    )
+    OmniScheduler.emit_m4_batch_memory_snapshot(scheduler, batch)
+    OmniScheduler.emit_m4_memory_profile_end(scheduler)
+    recorder.stop(wait=True)
+
+    names = [event["event_name"] for event in emitted]
+    assert "memory_static_census_complete" in names
+    code_predictor = next(
+        event
+        for event in emitted
+        if event["event_name"] == "memory_static_submodule"
+    )
+    assert code_predictor["metadata"]["component"] == "code_predictor"
+    assert code_predictor["metadata"]["included_in_parent"] is True
+    batch_event = next(
+        event for event in emitted if event["event_name"] == "memory_batch_snapshot"
+    )
+    assert batch_event["request_id"] == "r1"
+    assert batch_event["metadata"]["actual_batch_size"] == 1
+    assert batch_event["metadata"]["target_kv_occupied_tokens"] == 25
+    stop_event = next(
+        event
+        for event in emitted
+        if event["event_name"] == "memory_process_snapshot"
+        and event["metadata"].get("snapshot") == "m4_stop"
+    )
+    assert stop_event["metadata"]["batch_snapshot_count"] == 1
+    assert stop_event["metadata"][
+        "peak_allocator_growth_since_m4_start_bytes"
+    ] == 10

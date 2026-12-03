@@ -27,6 +27,7 @@ class FakeNVML(ModuleType):
         device_count: int = 4,
         device_name: str | bytes = b"NVIDIA H200",
         total_memory: int = 141 * 1024**3,
+        used_memory: int = 17 * 1024**3,
         processes: list[SimpleNamespace] | None = None,
         init_error: Exception | None = None,
         query_error: Exception | None = None,
@@ -36,6 +37,7 @@ class FakeNVML(ModuleType):
         self.device_count = device_count
         self.device_name = device_name
         self.total_memory = total_memory
+        self.used_memory = used_memory
         self.processes = processes or []
         self.init_error = init_error
         self.query_error = query_error
@@ -80,7 +82,11 @@ class FakeNVML(ModuleType):
     def nvmlDeviceGetMemoryInfo(self, handle: str) -> SimpleNamespace:
         if self.query_error is not None:
             raise self.query_error
-        return SimpleNamespace(total=self.total_memory)
+        return SimpleNamespace(
+            total=self.total_memory,
+            used=self.used_memory,
+            free=self.total_memory - self.used_memory,
+        )
 
 
 def install_fake_nvml(monkeypatch: pytest.MonkeyPatch, fake: FakeNVML) -> None:
@@ -245,6 +251,43 @@ def test_get_process_gpu_memory_returns_none_on_query_failure(
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
 
     assert gpu_memory.get_process_gpu_memory_bytes(0) is None
+
+
+def test_get_gpu_memory_snapshot_samples_device_and_process_together(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeNVML(
+        total_memory=1000,
+        used_memory=600,
+        processes=[SimpleNamespace(pid=os.getpid(), usedGpuMemory=250)],
+    )
+    install_fake_nvml(monkeypatch, fake)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
+
+    snapshot = gpu_memory.get_gpu_memory_snapshot(0)
+
+    assert snapshot.device_id == 3
+    assert snapshot.process_used_bytes == 250
+    assert snapshot.device_used_bytes == 600
+    assert snapshot.device_free_bytes == 400
+    assert snapshot.device_total_bytes == 1000
+    assert fake.index_handles == [3]
+    assert fake.shutdown_called is True
+
+
+def test_get_gpu_memory_snapshot_preserves_unavailable_counters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeNVML(query_error=RuntimeError("driver query failed"))
+    install_fake_nvml(monkeypatch, fake)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    snapshot = gpu_memory.get_gpu_memory_snapshot(0)
+
+    assert snapshot.process_used_bytes is None
+    assert snapshot.device_used_bytes is None
+    assert snapshot.device_free_bytes is None
+    assert snapshot.device_total_bytes is None
 
 
 def test_get_gpu_device_info_falls_back_to_torch_when_nvml_import_fails(

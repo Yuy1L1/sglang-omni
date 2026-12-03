@@ -81,6 +81,13 @@ def build_report(source: Path) -> tuple[dict[str, object], dict[str, list[dict[s
     starvation_starts: dict[str, dict[str, object]] = {}
     code2wav_rows: list[dict[str, object]] = []
     code2wav_starts: dict[tuple[str, object], deque[dict[str, object]]] = defaultdict(deque)
+    code_predictor_rows: list[dict[str, object]] = []
+    code_predictor_starts: dict[
+        tuple[str, object, object], deque[dict[str, object]]
+    ] = defaultdict(deque)
+    unmatched_transfer_receives: list[dict[str, object]] = []
+    unmatched_code2wav_ends: list[dict[str, object]] = []
+    unmatched_code_predictor_ends: list[dict[str, object]] = []
     request_rows: list[dict[str, object]] = []
     overlap_rows: list[dict[str, object]] = []
 
@@ -125,6 +132,16 @@ def build_report(source: Path) -> tuple[dict[str, object], dict[str, list[dict[s
                         "timing_semantics": "send_to_receive_host_wall_interval",
                     }
                 )
+            else:
+                unmatched_transfer_receives.append(
+                    {
+                        "request_id": rid,
+                        "from_stage": key[1],
+                        "to_stage": key[2],
+                        "chunk_id": key[3],
+                        "receive_monotonic_ns": ts,
+                    }
+                )
         elif name in (
             "scheduler_stream_chunk_enqueued",
             "talker_decode_row_selected",
@@ -160,6 +177,14 @@ def build_report(source: Path) -> tuple[dict[str, object], dict[str, list[dict[s
             key = (rid, md.get("start_frame"))
             starts = code2wav_starts.get(key)
             start = starts.popleft() if starts else None
+            if start is None:
+                unmatched_code2wav_ends.append(
+                    {
+                        "request_id": rid,
+                        "start_frame": md.get("start_frame"),
+                        "end_monotonic_ns": ts,
+                    }
+                )
             start_ts = timestamp_ns(start) if start is not None else None
             row_md = metadata(start) if start is not None else {}
             row_md = {**row_md, **md}
@@ -184,10 +209,45 @@ def build_report(source: Path) -> tuple[dict[str, object], dict[str, list[dict[s
                     **row_md,
                 }
             )
+        elif name == "code_predictor_host_start":
+            key = (rid, md.get("batch_id"), md.get("phase"))
+            code_predictor_starts[key].append(event)
+        elif name == "code_predictor_host_end":
+            key = (rid, md.get("batch_id"), md.get("phase"))
+            starts = code_predictor_starts.get(key)
+            start = starts.popleft() if starts else None
+            if start is None:
+                unmatched_code_predictor_ends.append(
+                    {
+                        "request_id": rid,
+                        "batch_id": md.get("batch_id"),
+                        "phase": md.get("phase"),
+                        "end_monotonic_ns": ts,
+                    }
+                )
+            else:
+                start_ts = timestamp_ns(start)
+                code_predictor_rows.append(
+                    {
+                        "request_id": rid,
+                        "batch_id": md.get("batch_id"),
+                        "phase": md.get("phase"),
+                        "actual_batch_size": md.get("actual_batch_size"),
+                        "start_monotonic_ns": start_ts,
+                        "end_monotonic_ns": ts,
+                        "host_enqueue_wall_ms": (ts - start_ts) / 1e6,
+                        "status": md.get("status"),
+                        "timing_semantics": "host_enqueue_wall_interval_not_gpu_execution",
+                    }
+                )
 
     for rid, request_events in sorted(by_request.items()):
         starts = [event for event in request_events if event.get("event_name") == "request_admission"]
         terminals = [event for event in request_events if event.get("event_name") == "terminal_response"]
+        if not starts and not terminals:
+            # Engine-level M4 events deliberately use a synthetic request id.
+            # They are not serving requests and must not change RQ5 denominators.
+            continue
         first_audio = [event for event in request_events if event.get("event_name") == "code2wav_first_audio"]
         text_sends = [
             event
@@ -202,6 +262,11 @@ def build_report(source: Path) -> tuple[dict[str, object], dict[str, list[dict[s
             and metadata(event).get("to_stage") == "code2wav"
         ]
         audio_windows = [row for row in code2wav_rows if row["request_id"] == rid]
+        talker_rows = [
+            event
+            for event in request_events
+            if event.get("event_name") == "talker_decode_row_selected"
+        ]
         admission_ns = timestamp_ns(starts[0]) if starts else None
         terminal_ns = timestamp_ns(terminals[-1]) if terminals else None
         first_audio_ns = timestamp_ns(first_audio[0]) if first_audio else None
@@ -218,6 +283,11 @@ def build_report(source: Path) -> tuple[dict[str, object], dict[str, list[dict[s
         text_span_s = (
             (timestamp_ns(text_sends[-1]) - timestamp_ns(text_sends[0])) / 1e9
             if len(text_sends) > 1
+            else None
+        )
+        talker_span_s = (
+            (timestamp_ns(talker_rows[-1]) - timestamp_ns(talker_rows[0])) / 1e9
+            if len(talker_rows) > 1
             else None
         )
         request_rows.append(
@@ -239,6 +309,12 @@ def build_report(source: Path) -> tuple[dict[str, object], dict[str, list[dict[s
                     else None
                 ),
                 "talker_to_code2wav_chunks": len(speech_sends),
+                "talker_decode_iterations": len(talker_rows),
+                "talker_speech_tokens_per_s": (
+                    (len(talker_rows) - 1) / talker_span_s
+                    if talker_span_s is not None and talker_span_s > 0
+                    else None
+                ),
                 "audio_samples": sum(
                     int(row["audio_samples"])
                     for row in audio_windows
@@ -281,6 +357,36 @@ def build_report(source: Path) -> tuple[dict[str, object], dict[str, list[dict[s
                     )
 
     incomplete_starvation = sorted(starvation_starts)
+    unmatched_transfer_sends = [
+        {
+            "request_id": key[0],
+            "from_stage": key[1],
+            "to_stage": key[2],
+            "chunk_id": key[3],
+            "send_monotonic_ns": timestamp_ns(event),
+        }
+        for key, pending in pending_sends.items()
+        for event in pending
+    ]
+    unmatched_code2wav_starts = [
+        {
+            "request_id": key[0],
+            "start_frame": key[1],
+            "start_monotonic_ns": timestamp_ns(event),
+        }
+        for key, pending in code2wav_starts.items()
+        for event in pending
+    ]
+    unmatched_code_predictor_starts = [
+        {
+            "request_id": key[0],
+            "batch_id": key[1],
+            "phase": key[2],
+            "start_monotonic_ns": timestamp_ns(event),
+        }
+        for key, pending in code_predictor_starts.items()
+        for event in pending
+    ]
     transfer_ms = [float(row["hop_wall_ms"]) for row in transfers]
     starvation_ms = [float(row["duration_ms"]) for row in starvation_rows]
     ttfa_s = [float(row["internal_ttfa_s"]) for row in request_rows if row.get("internal_ttfa_s") is not None]
@@ -291,6 +397,10 @@ def build_report(source: Path) -> tuple[dict[str, object], dict[str, list[dict[s
             "request_and_stage_intervals": "host wall time",
             "hop_latency": "send-event to receive-event wall time, not pure transport time",
             "code_predictor_host": "enqueue/wall scope only; use M3 for GPU execution",
+            "code_predictor_decode": (
+                "request-correlated host boundaries currently cover prefill; "
+                "decode GPU work is visible through qwen3_omni.code_predictor NVTX in M3"
+            ),
             "gpu_execution": "not present in this report; use the Nsight report",
             "rtf": "request admission-to-terminal wall time divided by emitted audio seconds",
         },
@@ -301,11 +411,24 @@ def build_report(source: Path) -> tuple[dict[str, object], dict[str, list[dict[s
         "internal_ttfa_s": summarize_values(ttfa_s),
         "real_time_factor": summarize_values(rtfs),
         "unclosed_talker_starvation_request_ids": incomplete_starvation,
+        "event_pair_completeness": {
+            "unmatched_transfer_send_count": len(unmatched_transfer_sends),
+            "unmatched_transfer_receive_count": len(unmatched_transfer_receives),
+            "unmatched_code2wav_start_count": len(unmatched_code2wav_starts),
+            "unmatched_code2wav_end_count": len(unmatched_code2wav_ends),
+            "unmatched_code_predictor_start_count": len(
+                unmatched_code_predictor_starts
+            ),
+            "unmatched_code_predictor_end_count": len(
+                unmatched_code_predictor_ends
+            ),
+        },
         "counts": {
             "chunk_transfers": len(transfers),
             "talker_queue_events": len(queue_rows),
             "talker_starvation_intervals": len(starvation_rows),
             "code2wav_windows": len(code2wav_rows),
+            "code_predictor_host_windows": len(code_predictor_rows),
             "stage_overlap_intervals": len(overlap_rows),
         },
     }
@@ -314,8 +437,15 @@ def build_report(source: Path) -> tuple[dict[str, object], dict[str, list[dict[s
         "talker_queue": queue_rows,
         "talker_starvation": starvation_rows,
         "code2wav_windows": code2wav_rows,
+        "code_predictor_host_windows": code_predictor_rows,
         "per_request_omni": request_rows,
         "stage_overlap": overlap_rows,
+        "unmatched_transfer_sends": unmatched_transfer_sends,
+        "unmatched_transfer_receives": unmatched_transfer_receives,
+        "unmatched_code2wav_starts": unmatched_code2wav_starts,
+        "unmatched_code2wav_ends": unmatched_code2wav_ends,
+        "unmatched_code_predictor_starts": unmatched_code_predictor_starts,
+        "unmatched_code_predictor_ends": unmatched_code_predictor_ends,
     }
     return report, tables
 

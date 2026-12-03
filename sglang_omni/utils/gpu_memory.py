@@ -45,6 +45,24 @@ class GpuDeviceInfo:
     total_memory_bytes: int | None
 
 
+@dataclass(frozen=True)
+class GpuMemorySnapshot:
+    """One unsynchronized NVML sample for a logical CUDA device.
+
+    Device totals and current-process usage are sampled through the same NVML
+    handle so M4 can preserve both accounting domains without paying for two
+    NVML init/query/shutdown cycles.  ``None`` means that NVML could not supply
+    the corresponding counter; it is never silently converted to zero.
+    """
+
+    logical_gpu_id: int
+    device_id: int | str | None
+    process_used_bytes: int | None
+    device_used_bytes: int | None
+    device_free_bytes: int | None
+    device_total_bytes: int | None
+
+
 def parse_cuda_visible_devices(value: str | None = None) -> list[int | str]:
     """Parse CUDA_VISIBLE_DEVICES into physical indices, UUIDs, or MIG ids."""
 
@@ -191,6 +209,77 @@ def get_process_gpu_memory_bytes(logical_gpu_id: int) -> int | None:
     except Exception as exc:
         logger.debug("NVML query failed; process GPU memory is unavailable: %s", exc)
         return None
+    finally:
+        shutdown_nvml(pynvml)
+
+
+def get_gpu_memory_snapshot(logical_gpu_id: int) -> GpuMemorySnapshot:
+    """Return device and current-process GPU memory in one NVML sample.
+
+    This reads host-side driver accounting only and does not synchronize CUDA.
+    Invalid ``CUDA_VISIBLE_DEVICES`` mappings remain configuration errors;
+    unavailable NVML counters are represented by ``None``.
+    """
+
+    visible_devices = parse_cuda_visible_devices()
+    device_id = resolve_visible_device_id(logical_gpu_id, visible_devices)
+    unavailable = GpuMemorySnapshot(
+        logical_gpu_id=logical_gpu_id,
+        device_id=device_id,
+        process_used_bytes=None,
+        device_used_bytes=None,
+        device_free_bytes=None,
+        device_total_bytes=None,
+    )
+    pynvml = try_import_pynvml()
+    if pynvml is None:
+        return unavailable
+
+    try:
+        pynvml.nvmlInit()
+    except Exception as exc:
+        logger.debug("NVML init failed; GPU memory snapshot is unavailable: %s", exc)
+        return unavailable
+
+    try:
+        if visible_devices:
+            try:
+                handle = get_device_handle(pynvml, device_id)
+            except Exception as exc:
+                raise InvalidGpuDeviceError(
+                    f"Failed to get NVML handle for visible device {device_id!r} "
+                    f"(logical_gpu_id={logical_gpu_id}). Check CUDA_VISIBLE_DEVICES "
+                    "and stage GPU placement."
+                ) from exc
+        else:
+            device_count = pynvml.nvmlDeviceGetCount()
+            if logical_gpu_id >= device_count:
+                raise InvalidGpuDeviceError(
+                    f"Invalid GPU device {logical_gpu_id}. Only {device_count} "
+                    "GPU(s) are visible to NVML."
+                )
+            handle = pynvml.nvmlDeviceGetHandleByIndex(logical_gpu_id)
+
+        memory = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        process_used = 0
+        pid = os.getpid()
+        for proc in pynvml.nvmlDeviceGetComputeRunningProcesses(handle):
+            if proc.pid == pid:
+                process_used = int(proc.usedGpuMemory)
+                break
+        return GpuMemorySnapshot(
+            logical_gpu_id=logical_gpu_id,
+            device_id=device_id,
+            process_used_bytes=process_used,
+            device_used_bytes=int(memory.used),
+            device_free_bytes=int(memory.free),
+            device_total_bytes=int(memory.total),
+        )
+    except InvalidGpuDeviceError:
+        raise
+    except Exception as exc:
+        logger.debug("NVML GPU memory snapshot failed: %s", exc)
+        return unavailable
     finally:
         shutdown_nvml(pynvml)
 

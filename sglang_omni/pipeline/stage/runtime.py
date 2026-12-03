@@ -55,6 +55,13 @@ from sglang_omni.profiler.event_recorder import set_active_stage as _set_active_
 from sglang_omni.profiler.event_recorder_types import (
     DEFAULT_FINALIZATION_TIMEOUT_SECONDS,
 )
+from sglang_omni.profiler.memory import (
+    module_storage_snapshot,
+    process_memory_snapshot,
+    reset_torch_allocator_peaks,
+    tensor_collection_storage_snapshot,
+    torch_allocator_snapshot,
+)
 from sglang_omni.proto import (
     AdminMessage,
     AdminOperation,
@@ -328,6 +335,7 @@ class Stage:
         self.profiler_shutdown = threading.Event()
         self.profiler_lane_abandoned = threading.Event()
         self.nsys_capture_run_id: str | None = None
+        self.m4_memory_device: object | None = None
         self.scheduler_thread: threading.Thread | None = None
         self.outbox_waiter: ThreadPoolExecutor | None = None
         self.outbox_task: asyncio.Task[None] | None = None
@@ -1446,6 +1454,10 @@ class Stage:
 
     async def on_admin(self, msg: AdminMessage) -> None:
         operation = msg.operation
+        print(
+            f"[ADMIN_DEBUG] RECV stage={self.name} action={operation.action}",
+            flush=True,
+        )
         if self.role == "leader" and self.tp_fanout is not None:
             local = await self.run_admin_operation(operation)
             try:
@@ -3059,6 +3071,8 @@ class Stage:
                     event_buffer_capacity=msg.event_buffer_capacity,
                     profile_mode=msg.profile_mode,
                 )
+                if msg.profile_mode == "M4":
+                    self.emit_m4_stage_memory_census()
             except Exception:
                 logger.warning(
                     "Stage %s failed to start request event recorder",
@@ -3067,6 +3081,185 @@ class Stage:
                 )
         else:
             pass
+
+    def emit_m4_stage_memory_census(self) -> None:
+        """Record non-AR stage weights and persistent memory at M4 start.
+
+        AR target/draft/KV accounting is emitted by ``OmniScheduler`` on its
+        scheduler thread.  This stage-level census covers encoders and
+        Code2Wav, whose schedulers expose their owned modules directly.
+        """
+        scheduler = self.scheduler
+        if scheduler is None:
+            return
+        components = dict(getattr(scheduler, "memory_profile_components", {}) or {})
+        model = getattr(scheduler, "model", None)
+        if model is not None and not components:
+            components[self.name] = model
+        if not components:
+            return
+
+        known_component_bytes = 0
+        component_device = None
+        for component, module in components.items():
+            snapshot = module_storage_snapshot(module)
+            known_component_bytes += snapshot.total_unique_bytes
+            _emit_event(
+                request_id="__memory_engine__",
+                stage=self.name,
+                event_name="memory_static_module",
+                metadata={"component": component, **snapshot.metadata()},
+            )
+            parameters = getattr(module, "parameters", None)
+            if component_device is None and callable(parameters):
+                try:
+                    component_device = next(parameters()).device
+                except (StopIteration, TypeError):
+                    pass
+
+        codec_pool = getattr(scheduler, "codec_pool", None)
+        if codec_pool is not None:
+            codec_state = tensor_collection_storage_snapshot(
+                (
+                    getattr(codec_pool, "histories", {}),
+                    getattr(codec_pool, "overlaps", {}),
+                    getattr(codec_pool, "keys", ()),
+                    getattr(codec_pool, "values", ()),
+                    getattr(codec_pool, "frame_positions", None),
+                )
+            )
+            known_component_bytes += codec_state["total_unique_bytes"]
+            _emit_event(
+                request_id="__memory_engine__",
+                stage=self.name,
+                event_name="memory_persistent_buffer",
+                metadata={
+                    "component": "code2wav_codec_state_pool",
+                    **codec_state,
+                    "capacity_slots": getattr(codec_pool, "num_slots", None),
+                    "available_slots": (
+                        codec_pool.available_size()
+                        if callable(getattr(codec_pool, "available_size", None))
+                        else None
+                    ),
+                    "bytes_per_slot": getattr(codec_pool, "bytes_per_slot", None),
+                },
+            )
+
+        graph_runner = getattr(scheduler, "cuda_graph_runner", None)
+        graph_stats = getattr(graph_runner, "memory_stats", None)
+        if isinstance(graph_stats, dict):
+            before = graph_stats.get("before")
+            after = graph_stats.get("after")
+            _emit_event(
+                request_id="__memory_engine__",
+                stage=self.name,
+                event_name="memory_cuda_graph_capture",
+                metadata={
+                    "role": self.name,
+                    "graph_footprint_bytes": graph_stats.get(
+                        "graph_footprint_bytes"
+                    ),
+                    "total_gpu_memory_fraction": graph_stats.get(
+                        "total_gpu_memory_fraction"
+                    ),
+                    "before_allocated_bytes": (
+                        before.get("allocated_bytes")
+                        if isinstance(before, dict)
+                        else None
+                    ),
+                    "before_reserved_bytes": (
+                        before.get("reserved_bytes")
+                        if isinstance(before, dict)
+                        else None
+                    ),
+                    "after_allocated_bytes": (
+                        after.get("allocated_bytes")
+                        if isinstance(after, dict)
+                        else None
+                    ),
+                    "after_reserved_bytes": (
+                        after.get("reserved_bytes")
+                        if isinstance(after, dict)
+                        else None
+                    ),
+                    "semantics": "code2wav_graph_capture_allocator_delta",
+                },
+            )
+
+        process = (
+            process_memory_snapshot(int(self.gpu_id))
+            if self.gpu_id is not None
+            else {"nvml_process_used_bytes": None, "gpu_id": None}
+        )
+        allocator = (
+            torch_allocator_snapshot(component_device)
+            if component_device is not None
+            and getattr(component_device, "type", None) == "cuda"
+            else {}
+        )
+        if component_device is not None and getattr(component_device, "type", None) == "cuda":
+            reset_torch_allocator_peaks(component_device)
+            self.m4_memory_device = component_device
+        else:
+            self.m4_memory_device = None
+        process_used = process.get("nvml_process_used_bytes")
+        _emit_event(
+            request_id="__memory_engine__",
+            stage=self.name,
+            event_name="memory_process_snapshot",
+            metadata={**process, **allocator, "snapshot": "m4_start"},
+        )
+        _emit_event(
+            request_id="__memory_engine__",
+            stage=self.name,
+            event_name="memory_accounting_summary",
+            metadata={
+                "known_stage_component_bytes": known_component_bytes,
+                "nvml_process_used_bytes": process_used,
+                "unattributed_process_bytes": (
+                    max(0, process_used - known_component_bytes)
+                    if isinstance(process_used, int)
+                    else None
+                ),
+                "process_may_host_multiple_stages": True,
+                "components_are_not_all_additive": True,
+            },
+        )
+        _emit_event(
+            request_id="__memory_engine__",
+            stage=self.name,
+            event_name="memory_static_census_complete",
+            metadata={"cuda_synchronization": False},
+        )
+
+    def emit_m4_stage_memory_end(self) -> None:
+        """Publish final process and peak allocator counters before M4 drains."""
+        scheduler_end = getattr(
+            self.scheduler, "emit_m4_memory_profile_end", None
+        )
+        if callable(scheduler_end):
+            scheduler_end(stage=self.name)
+        device = self.m4_memory_device
+        if device is None:
+            return
+        process = (
+            process_memory_snapshot(int(self.gpu_id))
+            if self.gpu_id is not None
+            else {"nvml_process_used_bytes": None, "gpu_id": None}
+        )
+        _emit_event(
+            request_id="__memory_engine__",
+            stage=self.name,
+            event_name="memory_process_snapshot",
+            metadata={
+                **process,
+                **torch_allocator_snapshot(device),
+                "snapshot": "m4_stop",
+                "cuda_synchronization": False,
+            },
+        )
+        self.m4_memory_device = None
 
     def is_nsys_capture_stage(self) -> bool:
         """Whether this stage owns the process-wide Nsight capture trigger."""
@@ -3084,7 +3277,12 @@ class Stage:
             raise RuntimeError(
                 f"Nsight capture {self.nsys_capture_run_id!r} is already active"
             )
-        result = torch.cuda.cudart().cudaProfilerStart()
+        print(f"[ADMIN_DEBUG] BEFORE cudaProfilerStart stage={self.name}", flush=True)
+        print("[ADMIN_DEBUG] BEFORE cudart()", flush=True)
+        cudart = torch.cuda.cudart()
+        print("[ADMIN_DEBUG] AFTER cudart()", flush=True)
+        result = cudart.cudaProfilerStart()
+        print(f"[ADMIN_DEBUG] AFTER cudaProfilerStart stage={self.name} result={result}", flush=True)
         if result not in (None, 0):
             raise RuntimeError(f"cudaProfilerStart failed with CUDA status {result}")
         self.nsys_capture_run_id = run_id
@@ -3191,6 +3389,8 @@ class Stage:
         if recorder.is_active() and (
             msg.run_id is None or recorder.active_run_id() == msg.run_id
         ):
+            if recorder.active_profile_mode() == "M4":
+                self.emit_m4_stage_memory_end()
             recorder.release_stage(self.name)
         else:
             pass

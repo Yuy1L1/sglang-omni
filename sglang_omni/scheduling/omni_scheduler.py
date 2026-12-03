@@ -97,6 +97,18 @@ from sglang_omni.profiler.event_recorder import (
 )
 from sglang_omni.profiler.event_recorder import get_active_stage as _get_active_stage
 from sglang_omni.profiler.event_recorder import get_recorder as _get_event_recorder
+from sglang_omni.profiler.memory import (
+    find_draft_allocator,
+    find_draft_model_runner,
+    graph_memory_snapshot,
+    kv_allocator_snapshot,
+    module_storage_snapshot,
+    process_memory_snapshot,
+    request_pool_snapshot,
+    reset_torch_allocator_peaks,
+    shared_storage_bytes,
+    torch_allocator_snapshot,
+)
 from sglang_omni.proto.admin import (
     ADMIN_CONTINUE_GENERATION,
     ADMIN_DESTROY_WEIGHTS_UPDATE_GROUP,
@@ -726,6 +738,9 @@ class OmniScheduler(Generic[RequestDataT]):
         self.current_scheduler_metrics_enabled = False
 
         self.draft_worker = tp_worker.speculative_worker
+        self._m4_run_id: str | None = None
+        self._m4_batch_count = 0
+        self._m4_start_allocated_bytes: int | None = None
         if self.draft_worker is None:
             self.spec_algorithm = SpeculativeAlgorithm.NONE
         elif server_args.enable_mixed_chunk:
@@ -3070,6 +3085,268 @@ class OmniScheduler(Generic[RequestDataT]):
         self.drain_request_build_results()
         self.drain_request_admission_results()
 
+    def prepare_m4_memory_profile(self) -> None:
+        """Emit one static memory census when a new M4 run reaches the scheduler.
+
+        This runs before the first profiled batch and resets PyTorch's peak
+        counters there.  Storage traversal and NVML accounting are intentionally
+        paid once per M4 run, never when profiling is disabled.  No CUDA tensor
+        contents are read and no device synchronization is introduced.
+        """
+        recorder = _get_event_recorder()
+        if recorder.active_profile_mode() != "M4":
+            return
+        run_id = recorder.active_run_id()
+        if run_id is None or run_id == self._m4_run_id:
+            return
+
+        started_ns = time.monotonic_ns()
+        self._m4_run_id = run_id
+        self._m4_batch_count = 0
+        reset_torch_allocator_peaks(self.device)
+
+        target_runner = self.tp_worker.model_runner
+        target_module = getattr(target_runner, "model", None)
+        draft_runner = find_draft_model_runner(self.draft_worker)
+        draft_module = getattr(draft_runner, "model", None)
+        target_storage = module_storage_snapshot(target_module)
+        draft_storage = module_storage_snapshot(draft_module)
+        overlap_bytes = shared_storage_bytes(target_storage, draft_storage)
+
+        target_allocator = self.token_to_kv_pool_allocator
+        draft_allocator = find_draft_allocator(self.draft_worker)
+        target_kv = kv_allocator_snapshot(target_allocator, role="target")
+        draft_kv = kv_allocator_snapshot(draft_allocator, role="draft")
+        draft_kv["shares_target_allocator"] = draft_allocator is target_allocator
+        req_pool = request_pool_snapshot(self.req_to_token_pool)
+        allocator = torch_allocator_snapshot(self.device)
+        self._m4_start_allocated_bytes = allocator.get("allocated_bytes")
+        process = process_memory_snapshot(self.gpu_id)
+
+        _emit_event(
+            request_id="__memory_engine__",
+            stage=None,
+            event_name="memory_static_module",
+            metadata={"component": "target_model", **target_storage.metadata()},
+        )
+        code_predictor = getattr(target_module, "code_predictor", None)
+        if code_predictor is not None:
+            code_predictor_storage = module_storage_snapshot(code_predictor)
+            _emit_event(
+                request_id="__memory_engine__",
+                stage=None,
+                event_name="memory_static_submodule",
+                metadata={
+                    "component": "code_predictor",
+                    "parent_component": "target_model",
+                    "included_in_parent": True,
+                    **code_predictor_storage.metadata(),
+                },
+            )
+        if draft_runner is not None:
+            _emit_event(
+                request_id="__memory_engine__",
+                stage=None,
+                event_name="memory_static_module",
+                metadata={"component": "draft_model", **draft_storage.metadata()},
+            )
+        _emit_event(
+            request_id="__memory_engine__",
+            stage=None,
+            event_name="memory_static_storage_overlap",
+            metadata={
+                "left_component": "target_model",
+                "right_component": "draft_model",
+                "shared_storage_bytes": overlap_bytes,
+                "semantics": "same_process_backing_storage_intersection",
+            },
+        )
+        _emit_event(
+            request_id="__memory_engine__",
+            stage=None,
+            event_name="memory_kv_capacity",
+            metadata=target_kv,
+        )
+        if draft_allocator is not None:
+            _emit_event(
+                request_id="__memory_engine__",
+                stage=None,
+                event_name="memory_kv_capacity",
+                metadata=draft_kv,
+            )
+        _emit_event(
+            request_id="__memory_engine__",
+            stage=None,
+            event_name="memory_request_pool_capacity",
+            metadata=req_pool,
+        )
+        _emit_event(
+            request_id="__memory_engine__",
+            stage=None,
+            event_name="memory_cuda_graph_capture",
+            metadata={"role": "target", **graph_memory_snapshot(target_runner)},
+        )
+        if draft_runner is not None:
+            _emit_event(
+                request_id="__memory_engine__",
+                stage=None,
+                event_name="memory_cuda_graph_capture",
+                metadata={"role": "draft", **graph_memory_snapshot(draft_runner)},
+            )
+
+        known_bytes = target_storage.total_unique_bytes
+        known_bytes += draft_storage.total_unique_bytes - overlap_bytes
+        target_kv_bytes = target_kv.get("capacity_bytes")
+        if isinstance(target_kv_bytes, int):
+            known_bytes += target_kv_bytes
+        draft_kv_bytes = draft_kv.get("capacity_bytes")
+        if draft_allocator is not target_allocator and isinstance(draft_kv_bytes, int):
+            known_bytes += draft_kv_bytes
+        process_bytes = process.get("nvml_process_used_bytes")
+        unattributed_bytes = (
+            max(0, process_bytes - known_bytes)
+            if isinstance(process_bytes, int)
+            else None
+        )
+        _emit_event(
+            request_id="__memory_engine__",
+            stage=None,
+            event_name="memory_process_snapshot",
+            metadata={**process, **allocator, "snapshot": "m4_start"},
+        )
+        _emit_event(
+            request_id="__memory_engine__",
+            stage=None,
+            event_name="memory_accounting_summary",
+            metadata={
+                "known_model_and_kv_bytes": known_bytes,
+                "nvml_process_used_bytes": process_bytes,
+                "unattributed_process_bytes": unattributed_bytes,
+                "unattributed_includes": (
+                    "cuda_context_graphs_allocator_slack_activations_and_other_buffers"
+                ),
+                "graph_capture_delta_not_subtracted": True,
+                "components_are_not_all_additive": True,
+            },
+        )
+        _emit_event(
+            request_id="__memory_engine__",
+            stage=None,
+            event_name="memory_static_census_complete",
+            metadata={
+                "overhead_ns": time.monotonic_ns() - started_ns,
+                "peak_counters_reset_before_census": True,
+                "cuda_synchronization": False,
+            },
+        )
+
+    def emit_m4_batch_memory_snapshot(self, batch: ScheduleBatch) -> None:
+        """Record per-iteration KV occupancy and allocator counters for M4."""
+        recorder = _get_event_recorder()
+        if recorder.active_profile_mode() != "M4":
+            return
+        self.prepare_m4_memory_profile()
+        self._m4_batch_count += 1
+
+        target_allocator = self.token_to_kv_pool_allocator
+        draft_allocator = find_draft_allocator(self.draft_worker)
+        target = kv_allocator_snapshot(target_allocator, role="target")
+        draft = kv_allocator_snapshot(draft_allocator, role="draft")
+        req_pool = request_pool_snapshot(self.req_to_token_pool)
+        allocator = torch_allocator_snapshot(self.device)
+        process = (
+            process_memory_snapshot(self.gpu_id)
+            if self._m4_batch_count % 16 == 0
+            else {}
+        )
+        phase = "prefill" if batch.forward_mode.is_extend() else "decode"
+        algorithm = batch.spec_algorithm.name.lower()
+        common: dict[str, object] = {
+            "batch_id": int(batch.forward_iter),
+            "iteration_id": int(batch.forward_iter),
+            "actual_batch_size": len(batch.reqs),
+            "phase": phase,
+            "algorithm": algorithm,
+            "target_kv_capacity_tokens": target.get("capacity_tokens"),
+            "target_kv_occupied_tokens": target.get("occupied_tokens"),
+            "target_kv_capacity_bytes": target.get("capacity_bytes"),
+            "target_kv_occupied_bytes_estimate": target.get(
+                "occupied_bytes_estimate"
+            ),
+            "draft_kv_capacity_tokens": draft.get("capacity_tokens"),
+            "draft_kv_occupied_tokens": draft.get("occupied_tokens"),
+            "draft_kv_capacity_bytes": draft.get("capacity_bytes"),
+            "draft_kv_occupied_bytes_estimate": draft.get(
+                "occupied_bytes_estimate"
+            ),
+            "draft_kv_shares_target_allocator": draft_allocator is target_allocator,
+            "request_pool_occupied_rows": req_pool.get("occupied_rows"),
+            **allocator,
+            "peak_allocator_growth_since_m4_start_bytes": (
+                max(
+                    0,
+                    allocator["max_allocated_bytes"]
+                    - self._m4_start_allocated_bytes,
+                )
+                if isinstance(self._m4_start_allocated_bytes, int)
+                and isinstance(allocator.get("max_allocated_bytes"), int)
+                else None
+            ),
+            "peak_allocator_growth_semantics": (
+                "process_allocator_peak_minus_m4_start_allocated; "
+                "not pure temporary activation memory"
+            ),
+            **process,
+            "nvml_sample_interval_batches": 16,
+            "cuda_synchronization": False,
+        }
+        for req in batch.reqs:
+            _emit_event(
+                request_id=req.rid,
+                stage=None,
+                event_name="memory_batch_snapshot",
+                metadata={
+                    **common,
+                    "context_length": req.seqlen,
+                    "committed_output_tokens": len(req.output_ids),
+                },
+            )
+
+    def emit_m4_memory_profile_end(self, *, stage: str | None = None) -> None:
+        """Close an AR M4 window with final allocator and NVML counters."""
+        recorder = _get_event_recorder()
+        if recorder.active_profile_mode() != "M4" or self._m4_run_id is None:
+            return
+        allocator = torch_allocator_snapshot(self.device)
+        _emit_event(
+            request_id="__memory_engine__",
+            stage=stage,
+            event_name="memory_process_snapshot",
+            metadata={
+                **process_memory_snapshot(self.gpu_id),
+                **allocator,
+                "snapshot": "m4_stop",
+                "batch_snapshot_count": self._m4_batch_count,
+                "peak_allocator_growth_since_m4_start_bytes": (
+                    max(
+                        0,
+                        allocator["max_allocated_bytes"]
+                        - self._m4_start_allocated_bytes,
+                    )
+                    if isinstance(self._m4_start_allocated_bytes, int)
+                    and isinstance(allocator.get("max_allocated_bytes"), int)
+                    else None
+                ),
+                "peak_allocator_growth_semantics": (
+                    "process_allocator_peak_minus_m4_start_allocated; "
+                    "not pure temporary activation memory"
+                ),
+                "cuda_synchronization": False,
+            },
+        )
+        self._m4_run_id = None
+        self._m4_start_allocated_bytes = None
+
     def run_batch(self, batch, pp_proxy_tensors=None):
         try:
             return self._run_batch(batch, pp_proxy_tensors)
@@ -3117,6 +3394,7 @@ class OmniScheduler(Generic[RequestDataT]):
             else:
                 pass
         self.emit_speculative_iteration_result(batch, result)
+        self.emit_m4_batch_memory_snapshot(batch)
         # note (Richard Wang): cache prompt before blocking tail inserts
         for req in batch.reqs:
             if req.output_ids and getattr(
@@ -3222,6 +3500,7 @@ class OmniScheduler(Generic[RequestDataT]):
         a ``GenerationBatchResult``.  We bridge the two formats here.
         """
         del pp_proxy_tensors
+        self.prepare_m4_memory_profile()
         self.emit_prefill_start_for_batch(batch)
         self.stamp_batch_launch(batch)
         self.emit_batch_execution_event(batch, "scheduler_batch_execution_start")
@@ -3542,6 +3821,7 @@ class OmniScheduler(Generic[RequestDataT]):
         (forward + sample, then ``post_decode_launch`` publishes the resolve
         payload), without waiting. Returns ``(sched_output, pending_step)``; the
         caller holds the pending step (launch-first keeps two steps in flight)."""
+        self.prepare_m4_memory_profile()
         self.emit_prefill_start_for_batch(batch)
         self.stamp_batch_launch(batch)
         sched_output = self.build_sched_output(batch)

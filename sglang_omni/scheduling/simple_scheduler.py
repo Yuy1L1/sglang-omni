@@ -93,6 +93,9 @@ class SimpleScheduler(Generic[ComputeInput, ComputeResult]):
         self.abort_callback = abort_callback
         self.shutdown_callback = shutdown_callback
         self.request_arrival_hook = request_arrival_hook
+        # Optional stage-owned modules exposed to the opt-in M4 census.  Empty
+        # by default, so ordinary serving and non-model stages pay no cost.
+        self.memory_profile_components: dict[str, object] = {}
         self.shutdown_lock = threading.Lock()
         self.aborted: set[str] = set()
         self.abort_lock = threading.Lock()

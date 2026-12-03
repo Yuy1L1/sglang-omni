@@ -106,6 +106,20 @@ def activity_rows(
     return result
 
 
+def activity_rows_from_tables(
+    connection: sqlite3.Connection,
+    tables: list[str],
+    strings: dict[int, str],
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for table in tables:
+        rows.extend(
+            {"source_table": table, **row}
+            for row in activity_rows(connection, table, strings)
+        )
+    return rows
+
+
 def merged_busy(intervals: list[tuple[int, int]]) -> tuple[int, list[int], int | None, int | None]:
     valid = sorted((start, end) for start, end in intervals if end >= start)
     if not valid:
@@ -148,16 +162,19 @@ def analyze(database: Path) -> tuple[dict[str, object], dict[str, list[dict[str,
         tables = set(names)
         schema = {name: columns(connection, name) for name in names}
         strings = load_strings(connection, tables)
-        kernel_table = "CUPTI_ACTIVITY_KIND_KERNEL" if "CUPTI_ACTIVITY_KIND_KERNEL" in tables else None
-        memcpy_table = "CUPTI_ACTIVITY_KIND_MEMCPY" if "CUPTI_ACTIVITY_KIND_MEMCPY" in tables else None
-        memset_table = "CUPTI_ACTIVITY_KIND_MEMSET" if "CUPTI_ACTIVITY_KIND_MEMSET" in tables else None
-        runtime_table = "CUPTI_ACTIVITY_KIND_RUNTIME" if "CUPTI_ACTIVITY_KIND_RUNTIME" in tables else None
+        activity_tables = [
+            name for name in names if name.startswith("CUPTI_ACTIVITY_KIND_")
+        ]
+        kernel_tables = [name for name in activity_tables if "KERNEL" in name]
+        memcpy_tables = [name for name in activity_tables if "MEMCPY" in name]
+        memset_tables = [name for name in activity_tables if "MEMSET" in name]
+        runtime_tables = [name for name in activity_tables if name.endswith("RUNTIME")]
         nvtx_table = "NVTX_EVENTS" if "NVTX_EVENTS" in tables else None
 
-        kernels = activity_rows(connection, kernel_table, strings) if kernel_table else []
-        memcpys = activity_rows(connection, memcpy_table, strings) if memcpy_table else []
-        memsets = activity_rows(connection, memset_table, strings) if memset_table else []
-        runtime = activity_rows(connection, runtime_table, strings) if runtime_table else []
+        kernels = activity_rows_from_tables(connection, kernel_tables, strings)
+        memcpys = activity_rows_from_tables(connection, memcpy_tables, strings)
+        memsets = activity_rows_from_tables(connection, memset_tables, strings)
+        runtime = activity_rows_from_tables(connection, runtime_tables, strings)
         nvtx = activity_rows(connection, nvtx_table, strings) if nvtx_table else []
 
         gpu_intervals: dict[object, list[tuple[int, int]]] = defaultdict(list)
@@ -200,6 +217,22 @@ def analyze(database: Path) -> tuple[dict[str, object], dict[str, list[dict[str,
             for name in names
             if "SCHED" in name.upper() or "CONTEXT_SWITCH" in name.upper()
         ]
+        missing_gpu_activity = []
+        if not kernel_tables:
+            missing_gpu_activity.append("kernel_activity_table")
+        elif not kernels:
+            missing_gpu_activity.append("kernel_activity_rows")
+        if not runtime_tables:
+            missing_gpu_activity.append("cuda_runtime_activity_table")
+        elif not runtime:
+            missing_gpu_activity.append("cuda_runtime_activity_rows")
+        capture_level = (
+            "gpu_execution"
+            if kernels and runtime
+            else "host_only"
+            if nvtx or "OSRT_API" in tables
+            else "metadata_only"
+        )
         report: dict[str, object] = {
             "semantics": {
                 "gpu_activity_busy_ratio": "union of kernel, memcpy, and memset intervals divided by their first-to-last activity span; this is not MFU",
@@ -209,6 +242,15 @@ def analyze(database: Path) -> tuple[dict[str, object], dict[str, list[dict[str,
                 "batch_cost": "join NVTX/model batch ranges to request-event batch_id separately; do not assign a shared interval to every request",
             },
             "database": str(database),
+            "capture_level": capture_level,
+            "gpu_activity_complete": not missing_gpu_activity,
+            "missing_gpu_activity": missing_gpu_activity,
+            "activity_tables": {
+                "kernel": kernel_tables,
+                "runtime": runtime_tables,
+                "memcpy": memcpy_tables,
+                "memset": memset_tables,
+            },
             "tables": names,
             "schema": schema,
             "counts": {

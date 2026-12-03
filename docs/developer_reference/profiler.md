@@ -169,6 +169,104 @@ The command writes `speculative_summary.json`,
 CSV is batch-level; the iteration CSV is request-level. GPU execution
 intervals still require M3/Nsight or another asynchronous GPU timestamp source.
 
+## Characterization modes and coverage
+
+The runtime-characterization modes are independent. Profiling is disabled by
+default; selecting one mode does not change scheduling or decoding policy.
+
+| Mode | Primary data | Supported boundaries | Deliberate limitations |
+|---|---|---|---|
+| M0 | Benchmark output only | Client latency/throughput | No runtime events |
+| M1 | Request JSONL | Admission, queues, stages, transfers, TTFT/TTFA, full-speech interaction | Host wall intervals, not GPU execution |
+| M2 | M1 plus speculative events | Draft preparation/forward, target verification, acceptance, KV bookkeeping/update, per-request acceptance | Host enqueue intervals; GPU attribution requires M3 |
+| M3 | M1 plus external Nsight Systems | CUDA kernels/APIs/memcpy, NVTX, OS runtime, batch NVTX ranges | Hardware counters and MFU are not inferred |
+| M4 | Structured memory JSONL | Component weights/buffers, target/draft KV capacity and occupancy, allocator/process peaks, graph capture deltas | Temporary allocations are process peaks unless a stage owns its process |
+
+Full-speech M1/M4 additionally records Thinker-to-Talker and Talker-to-Code2Wav
+chunks, queue depths, Talker starvation, CodePredictor host bounds, Code2Wav
+windows, TTFA, audio seconds, and stage overlap. Run:
+
+```bash
+python -m sglang_omni.profiler.omni_pipeline /ssd2/path/to/events \
+  --out-dir /ssd2/path/to/fresh-pipeline-report
+```
+
+The report preserves unmatched send/receive and start/end events instead of
+silently dropping them. CodePredictor's request-correlated host events currently
+cover its prefill invocation. Decode execution has the existing
+`qwen3_omni.code_predictor` NVTX range in M3; it is not relabeled as a
+request-level GPU duration.
+
+### M3 external Nsight capture
+
+The preferred NVIDIA path is an external, delayed-start capture. It avoids a
+serving-thread call to `cudaProfilerStart()` and adds no CUDA synchronization to
+the hot path. Use process-tree scope because the CUDA context belongs to a stage
+child rather than necessarily to the `sgl-omni` launcher:
+
+```bash
+NSYS_EXTERNAL_SESSION=omni-m3 \
+nsys profile --session-new=omni-m3 --start-later=true \
+  --trace=cuda,nvtx,osrt --cuda-trace-scope=process-tree \
+  --cuda-flush-interval=500 --cuda-graph-trace=node \
+  --sample=none --cpuctxsw=none --wait=all \
+  --export=sqlite --output=/ssd2/path/omni-m3 \
+  sgl-omni serve ...
+
+nsys start --session=omni-m3
+# Send the measured requests.
+nsys stop --session=omni-m3
+```
+
+`nsys stop` must complete while the CUDA-owning stage process is still alive.
+Killing the server first can discard buffered CUPTI activity even when host
+OSRT/NVTX records were exported. `ENUM_CUPTI_*` and `TARGET_INFO_CUDA_*` tables
+are metadata and do not prove that kernel activity was captured; verify that
+the SQLite export contains nonempty `CUPTI_ACTIVITY_KIND_KERNEL`, runtime, and
+memcpy tables.
+
+### M4 memory accounting
+
+Start `/start_request_profile` with `profile_mode="M4"`. M4 separates:
+
+- unique model parameter/buffer storage by component;
+- nested Talker CodePredictor storage, explicitly marked as included in the
+  parent target model so it is not double-counted;
+- target and draft KV pool capacity from logical token occupancy;
+- request-to-token and Code2Wav codec-state persistent pools;
+- CUDA Graph capture-time free-memory deltas;
+- PyTorch allocated/reserved/current peaks;
+- NVML process-used plus whole-device used/free/total memory from one sample; and
+- an explicitly unattributed process residual.
+
+Target/draft weight storage overlap is measured within one process. KV
+`occupied_bytes_estimate` is capacity bytes scaled by logical token occupancy;
+it is not a new allocation. CUDA Graph deltas, PyTorch reserved memory, NVML
+process memory, and component storage belong to different accounting domains
+and must not be blindly added. The emitted `components_are_not_all_additive`
+flag makes this explicit.
+
+M4 resets allocator peak counters at the start of the measured window, samples
+AR KV occupancy and PyTorch counters after each processed batch, samples NVML
+periodically, and emits final AR and non-AR process peaks before the recorder
+drains. `peak_allocator_growth_since_m4_start_bytes` is a process allocator
+high-water delta; it can include persistent request/runtime growth and is not
+reported as pure temporary activation memory.
+These operations read host-side allocator/storage metadata only; M4 does not
+read CUDA tensor contents or call `torch.cuda.synchronize()`.
+
+Generate the machine-readable report with:
+
+```bash
+python -m sglang_omni.profiler.memory /ssd2/path/to/events \
+  --out-dir /ssd2/path/to/fresh-memory-report
+```
+
+It writes `memory_summary.json`, `memory_static.csv`, per-request
+`memory_timeseries.csv`, deduplicated `memory_batch_timeseries.csv`, and
+`memory_component_summary.csv`. A batch time series without its
+`memory_static_census_complete` event is reported as incomplete.
+
 ## Full Duplex session Unit metrics
 
 Pass `event_buffer_capacity` to `POST /start_request_profile`, or to `POST /start_profile` when request-event recording is enabled. For example:

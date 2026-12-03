@@ -345,6 +345,15 @@ class Coordinator(SessionGraphRunner):
 
                 assert pending.future is not None
                 results = await asyncio.wait_for(pending.future, timeout=timeout_s)
+            except TimeoutError:
+                print(
+                    f"[ADMIN_DEBUG] TIMEOUT action={action} "
+                    f"expected={sorted(pending.expected_stages)} "
+                    f"received={sorted(pending.results)} "
+                    f"missing={sorted(pending.expected_stages - pending.results.keys())}",
+                    flush=True,
+                )
+                raise
             finally:
                 self.admin_ops.pop(op_id, None)
 
@@ -1154,6 +1163,12 @@ class Coordinator(SessionGraphRunner):
             return
         else:
             pass
+        print(
+            f"[ADMIN_DEBUG] ACK stage={result.stage} "
+            f"action={result.action} success={result.success} "
+            f"error={result.error} message={result.message}",
+            flush=True,
+        )
         pending.results[result.stage] = result
         if (
             pending.future is not None

@@ -1134,7 +1134,7 @@ def create_image_encoder_executor(
 
     # Preserve the calibrated image-encoder batching shape while allowing
     # deployments to opt into a batch wait through the shared encoder knob.
-    return SimpleScheduler(
+    scheduler = SimpleScheduler(
         _encode,
         batch_compute_fn=_encode_batch,
         max_batch_size=32,
@@ -1142,6 +1142,8 @@ def create_image_encoder_executor(
         request_cost_fn=create_image_encoder_request_cost_fn(model),
         max_batch_cost=QWEN3_IMAGE_ENCODER_BATCH_BUDGET_BYTES,
     )
+    scheduler.memory_profile_components = {"image_encoder": model}
+    return scheduler
 
 
 def create_audio_encoder_executor(
@@ -1215,13 +1217,15 @@ def create_audio_encoder_executor(
                     metadata={"modality": "audio", "batch_size": len(payloads)},
                 )
 
-    return SimpleScheduler(
+    scheduler = SimpleScheduler(
         _encode,
         batch_compute_fn=_encode_batch,
         max_batch_size=32,
         max_batch_wait_ms=encoder_batch_wait_ms(),
         batch_wait_when_idle=False,
     )
+    scheduler.memory_profile_components = {"audio_encoder": model}
+    return scheduler
 
 
 def create_decode_executor(model_path: str) -> StreamingDetokenizeScheduler:
